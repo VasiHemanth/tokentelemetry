@@ -6058,6 +6058,12 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
     billable_turns = 0
     assistant_turns = 0
     context_ratio: Optional[float] = None
+    # Ordinary turns leave every token counter at zero; the only place Qoder
+    # persists real token counts is the auto-compaction snapshot row
+    # (`compactUsage`). Accumulate whatever is actually recorded instead of
+    # forcing an honest zero everywhere.
+    tok_in = tok_out = tok_cached = tok_cache_write = 0
+    pre_compact: Optional[int] = None
     first_text = ""
     last_prompt = ""
     first_ts: Optional[datetime] = None
@@ -6097,6 +6103,22 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
                     last_ts = stamp if last_ts is None else max(last_ts, stamp)
 
                 rtype = row.get("type")
+                # Compaction snapshot: a `system` row with no `message.usage`.
+                # It carries the only real token counts in the transcript plus
+                # its own credit spend, which the assistant-only scan would
+                # otherwise miss entirely.
+                compact = row.get("compactUsage")
+                if isinstance(compact, dict):
+                    credits += _qoder_num(compact.get("credits"))
+                    tok_in += int(_qoder_num(compact.get("input_tokens")))
+                    tok_out += int(_qoder_num(compact.get("output_tokens")))
+                    tok_cached += int(_qoder_num(compact.get("cache_read_input_tokens")))
+                    tok_cache_write += int(_qoder_num(compact.get("cache_creation_input_tokens")))
+                compact_meta = row.get("compactMetadata")
+                if isinstance(compact_meta, dict) and isinstance(
+                        compact_meta.get("preTokens"), (int, float)) \
+                        and not isinstance(compact_meta.get("preTokens"), bool):
+                    pre_compact = int(compact_meta["preTokens"])
                 if rtype == "workspace-directories":
                     dirs = row.get("directories") or []
                     if not cwd and dirs and isinstance(dirs[0], str):
@@ -6157,6 +6179,12 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
         "skills_available": sorted(skills),
         "mcp_servers": sorted(servers),
         "hook_events": hooks,
+        "tokens": {
+            "input": tok_in, "output": tok_out, "cached": tok_cached,
+            "cache_creation": tok_cache_write, "reasoning": 0,
+            "total": tok_in + tok_out + tok_cached,
+        },
+        "pre_compact_tokens": pre_compact,
     }
 
 
@@ -6336,6 +6364,7 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
             "skills_available": parsed["skills_available"],
             "mcp_servers": parsed["mcp_servers"],
             "hook_events": parsed["hook_events"],
+            "pre_compact_tokens": parsed["pre_compact_tokens"],
         }
         for key in ("session_kind", "product_mode", "duration_ms", "turn_count"):
             if key in meta:
@@ -6348,9 +6377,10 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
             "timestamp": parsed["timestamp"],
             "display": display,
             "text": parsed["display"],
-            # Not a scan failure: Qoder records no token counts at all.
-            "tokens": {"input": 0, "output": 0, "cached": 0,
-                       "cache_creation": 0, "reasoning": 0, "total": 0},
+            # Ordinary Qoder turns report zero token counters; the only real
+            # counts come from the compaction snapshot, so the totals below are
+            # whatever the transcript actually recorded (often still all zero).
+            "tokens": parsed["tokens"],
             "cost": 0.0,
             "model": parsed["model"],
             "provider": agent_id,

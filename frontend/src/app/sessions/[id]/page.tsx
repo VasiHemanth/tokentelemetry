@@ -1016,33 +1016,61 @@ export default function SessionDetailPage() {
               {sessionInfo?.tokens && (
                 <div className="hidden lg:flex items-center gap-3 bg-[var(--tt-sunken)] px-3 h-9 rounded-[var(--tt-radius)] border border-[var(--tt-border)]">
                   {(agent === "qoder" || agent === "qoder-cn") ? (
-                    // Qoder writes a usage block with every token counter at
-                    // zero and bills in credits. Showing Input/Output/Cached
-                    // as 0 would read as a failed scan, which is exactly how
-                    // DSH's missing codec was misread — so show what Qoder
-                    // actually recorded, and say why the tokens are absent.
-                    <div
-                      className="flex items-center gap-3"
-                      title="Qoder records no token counts — its usage block reports zeros and it bills in credits instead. The $0.00 is a real subscription figure, not a missing value."
-                    >
-                      <TokenStat
-                        label="Credits"
-                        value={(sessionInfo.qoder?.credits ?? 0).toFixed(2)}
-                        accent="text-[var(--tt-brand)]"
-                      />
-                      {!!sessionInfo.qoder?.delegated_credits && (
-                        <>
-                          <span className="w-px h-5 bg-[var(--tt-border)]" />
-                          <TokenStat
-                            label="Delegated"
-                            value={`+${sessionInfo.qoder.delegated_credits.toFixed(2)}`}
-                            accent="text-[var(--tt-violet-fg)]"
-                          />
-                        </>
-                      )}
-                      <span className="w-px h-5 bg-[var(--tt-border)]" />
-                      <TokenStat label="Tokens" value="not recorded" />
-                    </div>
+                    sessionInfo.tokens && sessionInfo.tokens.total > 0 ? (
+                      // A compaction snapshot recorded real token counts; show
+                      // them next to the credit spend. Ordinary turns still
+                      // carry zeros and fall through to the credits-only view.
+                      <div className="flex items-center gap-3"
+                        title="Qoder bills in credits; the input/output/cached figures come from its auto-compaction snapshot, the only place it persists token counts.">
+                        <TokenStat
+                          label="Credits"
+                          value={(sessionInfo.qoder?.credits ?? 0).toFixed(2)}
+                          accent="text-[var(--tt-brand)]"
+                        />
+                        {!!sessionInfo.qoder?.delegated_credits && (
+                          <>
+                            <span className="w-px h-5 bg-[var(--tt-border)]" />
+                            <TokenStat
+                              label="Delegated"
+                              value={`+${sessionInfo.qoder.delegated_credits.toFixed(2)}`}
+                              accent="text-[var(--tt-violet-fg)]"
+                            />
+                          </>
+                        )}
+                        <span className="w-px h-5 bg-[var(--tt-border)]" />
+                        <TokenStat label="Input" value={sessionInfo.tokens.input.toLocaleString()} />
+                        <span className="w-px h-5 bg-[var(--tt-border)]" />
+                        <TokenStat label="Output" value={sessionInfo.tokens.output.toLocaleString()} />
+                        <span className="w-px h-5 bg-[var(--tt-border)]" />
+                        <TokenStat label="Cached" value={sessionInfo.tokens.cached.toLocaleString()} accent="text-[var(--tt-cyan-fg)]" />
+                      </div>
+                    ) : (
+                      // Ordinary turns report zero token counters and bill in
+                      // credits; showing 0 Input/Output/Cached would read as a
+                      // failed scan, so show what Qoder recorded and say why.
+                      <div
+                        className="flex items-center gap-3"
+                        title="Qoder records no token counts on ordinary turns — its usage block reports zeros and it bills in credits instead. The $0.00 is a real subscription figure, not a missing value."
+                      >
+                        <TokenStat
+                          label="Credits"
+                          value={(sessionInfo.qoder?.credits ?? 0).toFixed(2)}
+                          accent="text-[var(--tt-brand)]"
+                        />
+                        {!!sessionInfo.qoder?.delegated_credits && (
+                          <>
+                            <span className="w-px h-5 bg-[var(--tt-border)]" />
+                            <TokenStat
+                              label="Delegated"
+                              value={`+${sessionInfo.qoder.delegated_credits.toFixed(2)}`}
+                              accent="text-[var(--tt-violet-fg)]"
+                            />
+                          </>
+                        )}
+                        <span className="w-px h-5 bg-[var(--tt-border)]" />
+                        <TokenStat label="Tokens" value="not recorded" />
+                      </div>
+                    )
                   ) : agent === "grok" && sessionInfo.tokens.source !== "usage" ? (
                     // Session files only record a context-window footprint.
                     // When unified.jsonl has billed usage, source === "usage"

@@ -6,9 +6,10 @@ level deeper in <session-uuid>/subagents/. Record shapes here (the zeroed usage
 block, `credits`, workspace-directories, origin.kind, the attachment types) are
 taken from real on-disk Qoder output, not guessed from docs.
 
-The behaviour worth pinning is that Qoder records NO token counts at all and
-bills in credits: a scanner that silently reports zero looks identical to one
-that failed, so several of these tests exist to keep the difference visible.
+The behaviour worth pinning is that ordinary Qoder turns record NO token
+counts and bill in credits; the auto-compaction snapshot is the only row that
+persists real tokens. A scanner that silently reports zero looks identical to
+one that failed, so several of these tests exist to keep the difference visible.
 
 Run: pytest backend/test_qoder_scan.py -q
 """
@@ -124,6 +125,48 @@ def test_credits_are_summed_and_tokens_stay_zero(qoder):
     assert s["qoder"]["cli_version"] == "1.1.31"
     assert s["model"] == "qmodel_38max"
     assert s["provider"] == "qoder"
+
+
+def _compact_row(ts="2026-08-29T20:05:00.000Z"):
+    """Auto-compaction snapshot: the one row that carries real token counts."""
+    return {
+        "type": "system", "sessionId": "SID", "timestamp": ts,
+        "cwd": "/Users/dev/repo", "gitBranch": "main", "version": "1.1.31",
+        "isSidechain": False, "entrypoint": "cli",
+        "compactMetadata": {"trigger": "auto", "preTokens": 271451,
+                            "messagesSummarized": 466},
+        "compactUsage": {
+            "input_tokens": 251883, "output_tokens": 6649,
+            "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2048,
+            "credits": 15.360782097599998, "context_usage_ratio": 1,
+        },
+    }
+
+
+def test_compaction_snapshot_tokens_and_credits_are_recorded(qoder):
+    """The compaction snapshot is the only row with real token counts.
+
+    Ordinary turns leave every counter at zero, but the auto-compaction
+    `system` row persists its own input/output/cache tokens, its credit spend
+    and a pre-compaction context snapshot. These must survive the scan rather
+    than being forced to zero with the rest of the transcript.
+    """
+    _write_session(qoder, "-Users-dev-repo", "SID", [
+        _user("keep going"),
+        _assistant(1.25),
+        _compact_row(),
+    ])
+    sessions = main._scan_qoder_sessions()
+    assert len(sessions) == 1
+    s = sessions[0]
+    assert s["tokens"]["input"] == 251883
+    assert s["tokens"]["output"] == 6649
+    assert s["tokens"]["cached"] == 2048
+    assert s["tokens"]["cache_creation"] == 0
+    assert s["tokens"]["total"] == 251883 + 6649 + 2048
+    # The snapshot's own credit spend is counted too; it has no message.usage.
+    assert round(s["qoder"]["credits"], 2) == round(1.25 + 15.360782097599998, 2)
+    assert s["qoder"]["pre_compact_tokens"] == 271451
 
 
 def test_subagent_transcripts_are_not_counted_as_sessions(qoder):

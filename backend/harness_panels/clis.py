@@ -924,6 +924,8 @@ def _qoder_stats(path: Path) -> Optional[Dict[str, Any]]:
     out: Dict[str, Any] = {
         "id": path.stem, "model": None, "branch": "", "turns": 0,
         "credits": 0.0, "display": "", "version": None, "mtime": None,
+        "tokens": {"input": 0, "output": 0, "cached": 0,
+                   "cache_creation": 0, "total": 0},
     }
     try:
         out["mtime"] = path.stat().st_mtime
@@ -945,6 +947,19 @@ def _qoder_stats(path: Path) -> Optional[Dict[str, Any]]:
                 if isinstance(row.get("version"), str) and row["version"]:
                     out["version"] = row["version"]
                 rtype = row.get("type")
+                # Compaction snapshot carries the transcript's only real token
+                # counts and its own credit spend; it has no message.usage.
+                compact = row.get("compactUsage")
+                if isinstance(compact, dict):
+                    c = compact.get("credits")
+                    if isinstance(c, (int, float)) and not isinstance(c, bool):
+                        out["credits"] += float(c)
+                    tok = out["tokens"]
+                    tok["input"] += int(compact.get("input_tokens") or 0)
+                    tok["output"] += int(compact.get("output_tokens") or 0)
+                    tok["cached"] += int(compact.get("cache_read_input_tokens") or 0)
+                    tok["cache_creation"] += int(compact.get("cache_creation_input_tokens") or 0)
+                    tok["total"] = tok["input"] + tok["output"] + tok["cached"]
                 if rtype == "assistant":
                     msg = row.get("message") or {}
                     out["turns"] += 1
@@ -1145,11 +1160,11 @@ def _build_qoder(agent_id: str, cli_root: Path, ide_dir: Optional[Path],
 
     not_avail = [
         unavailable("tokens",
-            "Qoder records no token counts. Every turn carries an "
-            "Anthropic-shaped usage block whose input, output and cache "
-            "counters are all zero, and bills in credits instead — so the "
-            "0 tokens and $0.00 shown elsewhere are what Qoder reports, not a "
-            "failed scan. The credit figures above are the real spend."),
+            "Ordinary Qoder turns report zero input/output/cache counters "
+            "and bill in credits. The only real token counts live on the "
+            "auto-compaction snapshot row; when one exists those snapshot "
+            "tokens are shown, otherwise the zeros are what Qoder reports, "
+            "not a failed scan. The credit figures are the real spend."),
         unavailable("models",
             "Model ids stay opaque. Qoder reports internal names such as "
             "qmodel_38max, and its catalogue at .models/<uid>/catalog-v6 is "
