@@ -455,7 +455,7 @@ export default function SessionDetailPage() {
       // grok/codex/antigravity/opencode/zcode/hermes parent-child links, dsh full via
       // its children's own session logs, qoder full but in credits — it records
       // no token counts at all).
-      if (["claude", "cursor", "opencode", "hermes", "grok", "codex", "antigravity", "dsh", "qoder", "zcode"].includes(agent)) {
+      if (["claude", "cursor", "opencode", "hermes", "grok", "codex", "antigravity", "dsh", "qoder", "qoder-cn", "zcode"].includes(agent)) {
         apiFetch(`/sessions/${id}/delegation?agent=${agent}`)
           .then(res => res.json())
           .then(data => setDelegation(data && data.supported ? data : null))
@@ -665,7 +665,7 @@ export default function SessionDetailPage() {
       dsh: agent === "dsh" ? sessionInfo?.dsh : undefined,
       // Same for Qoder: its session log records the skills and MCP servers the
       // run was actually offered.
-      qoder: agent === "qoder" ? sessionInfo?.qoder : undefined,
+      qoder: (agent === "qoder" || agent === "qoder-cn") ? sessionInfo?.qoder : undefined,
     };
   }, [agent, events, rawEvents, sessionInfo, modelsUsed, projectConfig, id]);
 
@@ -681,7 +681,7 @@ export default function SessionDetailPage() {
     // records the live set in its own session log. /config would have shown
     // this project 48 skills that are all user-scoped Claude/Gemini/Qwen ones
     // and none of Qoder's — capabilities the run never had.
-    if (agent === "dsh" || agent === "qoder") return;
+    if (agent === "dsh" || agent === "qoder" || agent === "qoder-cn") return;
     const cwd = events.find((e) => e.type === "session_meta")?.payload?.cwd || sessionInfo?.project;
     if (!cwd) return;
     apiFetch(`/config?project=${encodeURIComponent(cwd)}`)
@@ -1015,7 +1015,7 @@ export default function SessionDetailPage() {
             <div className="flex items-center gap-2 flex-wrap justify-end">
               {sessionInfo?.tokens && (
                 <div className="hidden lg:flex items-center gap-3 bg-[var(--tt-sunken)] px-3 h-9 rounded-[var(--tt-radius)] border border-[var(--tt-border)]">
-                  {agent === "qoder" ? (
+                  {(agent === "qoder" || agent === "qoder-cn") ? (
                     // Qoder writes a usage block with every token counter at
                     // zero and bills in credits. Showing Input/Output/Cached
                     // as 0 would read as a failed scan, which is exactly how

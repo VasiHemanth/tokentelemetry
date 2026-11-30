@@ -623,6 +623,13 @@ QODER_IDE_DIR = Path(
     os.environ.get("QODER_IDE_HOME")
     or (HOME / "Library/Application Support/com.qoder.app.stable")
 ).expanduser()
+# Qoder also ships a mainland-China edition under ~/.qoder-cn (launched via the
+# qoderclicn entry). It writes the SAME Claude-shaped JSONL under its own
+# projects/ tree, but is exposed as its own "qoder-cn" agent key so its
+# sessions and credits show on a separate tile. QODER_CN_HOME exists for
+# tests/relocation.
+QODER_CN_DIR = Path(os.environ.get("QODER_CN_HOME") or (HOME / ".qoder-cn")).expanduser()
+QODER_CN_PROJECTS_DIR = QODER_CN_DIR / "projects"
 HF_DIR = HOME / ".cache/huggingface"
 def _opencode_dbs_in(d: Path) -> List[Path]:
     """DB files OpenCode may have written inside data dir ``d``, canonical first.
@@ -3506,7 +3513,12 @@ def _list_available_agents() -> list:
     if KIMI_SESSIONS_DIR.is_dir(): agents.append("kimi")
     # projects/, not the root: Qoder's installer creates ~/.qoder before the
     # first session exists, so the root alone would advertise an empty agent.
-    if QODER_PROJECTS_DIR.is_dir(): agents.append("qoder")
+    # The mainland-China edition (~/.qoder-cn) ships as a separate agent key
+    # so its sessions and credits are shown on their own tile.
+    if QODER_PROJECTS_DIR.is_dir():
+        agents.append("qoder")
+    if QODER_CN_PROJECTS_DIR.is_dir():
+        agents.append("qoder-cn")
     # SmallCode traces are project-local; cheaply check only the explicitly
     # configured extra roots here (the full project-derived root set is only
     # known after _scan_sessions_sync runs the other scanners).
@@ -6244,8 +6256,22 @@ def _qoder_ide_sessions() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _qoder_project_roots() -> List[Path]:
+    """Existing Qoder transcript roots: international (~/.qoder) and CN (~/.qoder-cn).
+
+    Both editions write the same ``projects/<slug>/<uuid>.jsonl`` layout. The
+    list is de-duplicated and filtered to directories that actually exist, so
+    an uninstalled edition is a silent no-op rather than a glob error.
+    """
+    roots: List[Path] = []
+    for d in (QODER_PROJECTS_DIR, QODER_CN_PROJECTS_DIR):
+        if d.is_dir() and d not in roots:
+            roots.append(d)
+    return roots
+
+
 def _scan_qoder_sessions() -> List[Dict[str, Any]]:
-    """Scan Qoder sessions under ~/.qoder/projects/.
+    """Scan Qoder sessions under ~/.qoder/projects/ (and ~/.qoder-cn/projects/).
 
     Layout: projects/<slugged-cwd>/<session-uuid>.jsonl, with child transcripts
     one level deeper at projects/<slugged-cwd>/<session-uuid>/subagents/*.jsonl.
@@ -6265,14 +6291,20 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
     Under billing_mode "subscription" a $0.00 cost is the correct reading, not
     a missing value.
     """
-    if not QODER_PROJECTS_DIR.is_dir():
+    roots = _qoder_project_roots()
+    if not roots:
         return []
 
     aliases = _load_project_aliases()
     ide = _qoder_ide_sessions()
     out: List[Dict[str, Any]] = []
 
-    for transcript in sorted(QODER_PROJECTS_DIR.glob("*/*.jsonl")):
+    transcripts: List[tuple] = []
+    for root in roots:
+        agent_id = "qoder-cn" if root == QODER_CN_PROJECTS_DIR else "qoder"
+        for transcript in root.glob("*/*.jsonl"):
+            transcripts.append((transcript, agent_id))
+    for transcript, agent_id in sorted(transcripts, key=lambda item: item[0]):
         parsed = _qoder_parse_session(transcript)
         if not parsed:
             continue
@@ -6311,7 +6343,7 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
 
         sess: Dict[str, Any] = {
             "id": sid,
-            "agent": "qoder",
+            "agent": agent_id,
             "project": aliases.get(parsed["project"], parsed["project"]),
             "timestamp": parsed["timestamp"],
             "display": display,
@@ -6321,7 +6353,7 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
                        "cache_creation": 0, "reasoning": 0, "total": 0},
             "cost": 0.0,
             "model": parsed["model"],
-            "provider": "qoder",
+            "provider": agent_id,
             "mcp_tools": [t for t in parsed["tool_counts"] if t.startswith("mcp")],
             "has_plan": False,
             "plans": [],
@@ -6562,14 +6594,18 @@ def _scan_zcode_sessions() -> List[Dict[str, Any]]:
     return sessions
 
 
-def _qoder_session_file(session_id: str) -> Optional[Path]:
-    """Locate one Qoder transcript by session id."""
-    if not QODER_PROJECTS_DIR.is_dir() or not session_id:
+def _qoder_session_file(session_id: str, agent: str = "qoder") -> Optional[Path]:
+    """Locate one Qoder transcript by session id, scoped to its edition root."""
+    if not session_id:
         return None
     if "/" in session_id or "\\" in session_id or ".." in session_id:
         return None
-    for match in QODER_PROJECTS_DIR.glob(f"*/{session_id}.jsonl"):
-        return match
+    roots = [QODER_CN_PROJECTS_DIR] if agent == "qoder-cn" else _qoder_project_roots()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for match in root.glob(f"*/{session_id}.jsonl"):
+            return match
     return None
 
 
@@ -6982,7 +7018,8 @@ def _opencode_resolve_model(val):
 # .meta.json naming the agent type and the task — spend per child is real, but
 # denominated in credits rather than tokens.
 _DELEGATION_CAPABLE_AGENTS = {"claude", "cursor", "opencode", "hermes",
-                              "grok", "codex", "antigravity", "cline", "qoder"}
+                              "grok", "codex", "antigravity", "cline", "qoder",
+                              "qoder-cn"}
 
 
 # content is JSON-escaped inside the INVOKE_SUBAGENT step record, so the quote
@@ -10815,11 +10852,11 @@ async def get_session_detail(session_id: str, agent: str, raw: bool = False):
             return {"error": "Not found"}
         return _dsh_trace_events(sess_file)
 
-    elif agent == "qoder":
+    elif agent in ("qoder", "qoder-cn"):
         # Qoder writes Claude-shaped JSONL, so _qoder_trace_events filters
         # rather than converts: it drops the harness's own injected context and
         # strips the <system-reminder> prefix from the opening human prompt.
-        sess_file = _qoder_session_file(session_id)
+        sess_file = _qoder_session_file(session_id, agent)
         if not sess_file:
             return {"error": "Not found"}
         return _qoder_trace_events(sess_file)
@@ -11589,12 +11626,12 @@ async def session_delegation(session_id: str, agent: str):
                 "subagents": subagents, "totals": totals,
                 "cost": sum(s["cost"] for s in subagents)}
 
-    if agent == "qoder":
+    if agent in ("qoder", "qoder-cn"):
         # Qoder children sit beside the parent transcript, each with a
         # .meta.json naming the agent type and the task it was given. Their
         # spend is real but denominated in credits, so tokens_recorded is
         # False and the figure to read is delegated_credits.
-        parent_file = _qoder_session_file(session_id)
+        parent_file = _qoder_session_file(session_id, agent)
         if parent_file is None:
             return {"error": "Not found"}
         kids = _qoder_subagents(parent_file.parent / parent_file.stem)
