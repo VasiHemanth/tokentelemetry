@@ -18,7 +18,10 @@ import type { Event, TraceValue } from "../../traceEvents";
 import type { HarnessAdapter, ChildFetch } from "../index";
 import type { SpanTokens, TraceSpan } from "../types";
 
-type Shape = "claude" | "dsh" | "pi" | "qoder";
+type Shape = "claude" | "dsh" | "pi" | "qoder" | "qoder-cn";
+
+/** Qoder (international + CN) bills in credits and reports no token counts. */
+const IS_QODER = (shape: Shape): boolean => shape === "qoder" || shape === "qoder-cn";
 
 interface BuildOpts {
   /** Child traces open with the task prompt rather than a user prompt. */
@@ -334,7 +337,7 @@ function buildSpans(shape: Shape, events: Event[], delegation: TraceValue | null
   function spawnSpan(id: string, name: string, block: TraceValue, input: TraceValue, index: number, t: number): TraceSpan {
     let entry: DelegationEntry | undefined;
     if (shape === "claude") entry = byToolUse.get(block.id);
-    else if (shape === "qoder") {
+    else if (IS_QODER(shape)) {
       entry = subs.find((s) => !usedByDescription.has(s) && s.description && s.description === input.description);
       if (entry) usedByDescription.add(entry);
     }
@@ -367,7 +370,7 @@ function buildSpans(shape: Shape, events: Event[], delegation: TraceValue | null
     if (entry.agent_id) a.childId = entry.agent_id;
     if (entry.model) a.model = entry.model;
     // Qoder reports credits instead of tokens and cost; zeros there mean unknown.
-    const keepZero = shape !== "qoder";
+    const keepZero = !IS_QODER(shape);
     const total = entry.tokens?.total;
     if (typeof total === "number" && (keepZero || total > 0)) a.totalTokens = total;
     if (typeof entry.cost === "number" && (keepZero || entry.cost > 0)) a.cost = entry.cost;
@@ -404,7 +407,7 @@ function buildSpans(shape: Shape, events: Event[], delegation: TraceValue | null
       return;
     }
     // Unlinked calls, and qoder (no times in its delegation), span the call window.
-    if (!linked.has(span) || shape === "qoder") {
+    if (!linked.has(span) || IS_QODER(shape)) {
       span.start = callTime;
       span.end = Math.max(t, callTime);
       return;

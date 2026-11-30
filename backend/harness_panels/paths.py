@@ -53,6 +53,10 @@ CLINE_DIR = _env_path("TT_CLINE_DIR") or (HOME / ".cline")
 # transcripts under ~/.qoder and a separate Electron store in Application
 # Support; the panel spans both because neither alone is the agent's footprint.
 QODER_DIR = _env_path("QODER_HOME") or (HOME / ".qoder")
+QODER_PROJECTS_DIR = QODER_DIR / "projects"
+# Mainland-China edition: same JSONL layout under its own dotfile root.
+QODER_CN_DIR = _env_path("QODER_CN_HOME") or (HOME / ".qoder-cn")
+QODER_CN_PROJECTS_DIR = QODER_CN_DIR / "projects"
 QODER_IDE_DIR = (_env_path("QODER_IDE_HOME")
                  or (HOME / "Library" / "Application Support" / "com.qoder.app.stable"))
 # Same contract as main.py's HERMES_DIR.

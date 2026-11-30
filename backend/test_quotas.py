@@ -918,7 +918,7 @@ def test_every_supported_agent_has_a_quota_entry():
     import main
 
     roster = set(re.findall(
-        r"^  (\w+):\s*\{ key:",
+        r'^  "?([\w-]+)"?:\s*\{ key:',
         (Path(__file__).resolve().parents[1] / "frontend" / "src" / "lib" / "agents.ts").read_text(),
         re.M,
     ))
@@ -941,7 +941,7 @@ def test_default_quota_providers_roster_is_exact_and_stable():
     assert [p.provider_id for p in providers] == [
         "codex", "claude", "cursor", "opencode", "copilot", "grok", "gemini",
         "antigravity", "qwen", "vibe", "hermes", "cline", "pi", "omp",
-        "smallcode", "muse", "prime", "dsh", "qoder", "zcode", "kimi",
+        "smallcode", "muse", "prime", "dsh", "qoder", "qoder-cn", "zcode", "kimi",
         "openai_compat",
     ]
 
@@ -955,7 +955,7 @@ def test_default_quota_providers_roster_is_exact_and_stable():
     statics = {p.provider_id: p for p in providers if isinstance(p, StaticQuotaProvider)}
     assert set(statics) == {
         "antigravity", "qwen", "vibe", "hermes", "cline", "pi", "omp",
-        "smallcode", "muse", "prime", "dsh", "qoder", "zcode", "kimi",
+        "smallcode", "muse", "prime", "dsh", "qoder", "qoder-cn", "zcode", "kimi",
         "openai_compat",
     }
     assert statics["omp"].display_name == "Oh My Pi"

@@ -49,6 +49,7 @@ BUILDERS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "dsh": clis.build_dsh,
     "kimi": clis.build_kimi,
     "qoder": clis.build_qoder,
+    "qoder-cn": clis.build_qoder_cn,
     "smallcode": clis.build_smallcode,
     "hermes": hermes.build_hermes,
     "zcode": zcode.build,

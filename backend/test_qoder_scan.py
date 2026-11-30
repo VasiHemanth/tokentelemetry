@@ -85,12 +85,16 @@ def qoder(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "QODER_DIR", root)
     monkeypatch.setattr(main, "QODER_PROJECTS_DIR", projects)
     monkeypatch.setattr(main, "QODER_IDE_DIR", tmp_path / "no-ide")
+    cn = tmp_path / ".qoder-cn"
+    monkeypatch.setattr(main, "QODER_CN_DIR", cn)
+    monkeypatch.setattr(main, "QODER_CN_PROJECTS_DIR", cn / "projects")
     return projects
 
 
 def test_no_projects_directory_scans_nothing(tmp_path, monkeypatch):
     """The installer creates ~/.qoder before the first session exists."""
     monkeypatch.setattr(main, "QODER_PROJECTS_DIR", tmp_path / "nope")
+    monkeypatch.setattr(main, "QODER_CN_PROJECTS_DIR", tmp_path / "nope-cn")
     assert main._scan_qoder_sessions() == []
 
 
@@ -363,6 +367,8 @@ def test_ide_database_supplies_the_session_title(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "QODER_DIR", root)
     monkeypatch.setattr(main, "QODER_PROJECTS_DIR", projects)
     monkeypatch.setattr(main, "QODER_IDE_DIR", ide)
+    monkeypatch.setattr(main, "QODER_CN_DIR", tmp_path / ".qoder-cn")
+    monkeypatch.setattr(main, "QODER_CN_PROJECTS_DIR", tmp_path / ".qoder-cn" / "projects")
 
     _write_session(projects, "-Users-dev-repo", "SID", [
         _user("a very long rambling first prompt nobody would pick as a title"),
@@ -387,6 +393,8 @@ def test_ide_database_never_adds_sessions_of_its_own(tmp_path, monkeypatch):
     monkeypatch.setattr(main, "QODER_DIR", root)
     monkeypatch.setattr(main, "QODER_PROJECTS_DIR", projects)
     monkeypatch.setattr(main, "QODER_IDE_DIR", ide)
+    monkeypatch.setattr(main, "QODER_CN_DIR", tmp_path / ".qoder-cn")
+    monkeypatch.setattr(main, "QODER_CN_PROJECTS_DIR", tmp_path / ".qoder-cn" / "projects")
 
     _write_session(projects, "-Users-dev-repo", "SID", [_assistant(1.0)])
     _write_ide_db(ide / "main.sqlite",

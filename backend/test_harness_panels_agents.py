@@ -43,7 +43,7 @@ def test_every_supported_agent_has_a_builder():
     supported = {
         "claude", "codex", "gemini", "antigravity", "qwen", "vibe", "cursor",
         "copilot", "opencode", "grok", "cline", "smallcode", "pi", "muse",
-        "prime", "dsh", "qoder", "hermes", "zcode", "kimi", "omp",
+        "prime", "dsh", "qoder", "qoder-cn", "hermes", "zcode", "kimi", "omp",
     }
     assert supported == set(harness_panels.BUILDERS) | set(harness_panels.PLANNED), (
         "every supported agent needs an extractor or a PLANNED entry; "
@@ -397,6 +397,7 @@ def test_qoder_reports_credits_and_flags_absent_tokens(tmp_path, monkeypatch):
         _qoder_turn(2.0),
     ]), encoding="utf-8")
     monkeypatch.setattr(hp_paths, "QODER_DIR", root)
+    monkeypatch.setattr(hp_paths, "QODER_CN_DIR", tmp_path / ".qoder-cn")
     monkeypatch.setattr(hp_paths, "QODER_IDE_DIR", tmp_path / "no-ide")
 
     doc = clis.build_qoder()
@@ -419,6 +420,7 @@ def test_qoder_panel_survives_a_missing_ide_database(tmp_path, monkeypatch):
     proj.mkdir(parents=True)
     (proj / "s1.jsonl").write_text(_qoder_turn(1.0), encoding="utf-8")
     monkeypatch.setattr(hp_paths, "QODER_DIR", root)
+    monkeypatch.setattr(hp_paths, "QODER_CN_DIR", tmp_path / ".qoder-cn")
     monkeypatch.setattr(hp_paths, "QODER_IDE_DIR", tmp_path / "absent")
 
     doc = clis.build_qoder()
@@ -432,6 +434,7 @@ def test_qoder_not_installed_before_any_session(tmp_path, monkeypatch):
     root = tmp_path / ".qoder"
     (root / "logs").mkdir(parents=True)
     monkeypatch.setattr(hp_paths, "QODER_DIR", root)
+    monkeypatch.setattr(hp_paths, "QODER_CN_DIR", tmp_path / ".qoder-cn")
     assert clis.build_qoder()["installed"] is False
 
 
@@ -678,7 +681,7 @@ def test_missing_directory_yields_not_installed(agent, tmp_path, monkeypatch):
     for name in ("CLAUDE_DIR", "CODEX_DIR", "COPILOT_DIR", "GROK_DIR", "GEMINI_DIR",
                  "QWEN_DIR", "VIBE_DIR", "CURSOR_DIR", "PI_DIR", "DSH_DIR",
                  "CLINE_DIR", "MUSE_DIR", "PRIME_DIR", "HERMES_DIR",
-                 "QODER_DIR", "QODER_IDE_DIR", "KIMI_DIR", "OMP_DIR"):
+                 "QODER_DIR", "QODER_CN_DIR", "QODER_IDE_DIR", "KIMI_DIR", "OMP_DIR"):
         monkeypatch.setattr(hp_paths, name, absent, raising=False)
     monkeypatch.setattr(hp_paths, "ANTIGRAVITY_SURFACES", [], raising=False)
     monkeypatch.setattr(hp_paths, "smallcode_roots", lambda: [], raising=False)

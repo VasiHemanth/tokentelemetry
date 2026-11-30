@@ -56,6 +56,7 @@
   --agent-prime:       #D4FF47;
   --agent-dsh:         #4D6BFE;
   --agent-qoder:       #e4e4e7;
+  --agent-qoder-cn:    #e14d2f;
   --agent-zcode:       #e4e4e7;
   --agent-omp:         #e4e4e7;
   /* Kimi's mark is black-on-white, so the var holds the dark-theme tint (a
@@ -111,6 +112,7 @@
   --agent-grok: #52525b;
   --agent-pi:   #111827;
   --agent-qoder: #52525b;
+  --agent-qoder-cn: #e14d2f;
   --agent-zcode: #52525b;
   --agent-omp:   #52525b;
   --agent-kimi:  #18181b;

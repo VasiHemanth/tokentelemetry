@@ -41,6 +41,7 @@ const ADAPTERS: Record<string, HarnessAdapter> = {
   dsh: claudeShapeAdapter("dsh"),
   pi: claudeShapeAdapter("pi"),
   qoder: claudeShapeAdapter("qoder"),
+  "qoder-cn": claudeShapeAdapter("qoder-cn"),
   codex: codexAdapter,
   gemini: geminiAdapter,
   qwen: qwenAdapter,
