@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tokentelemetry-backend"
+version = "0.1.0"
+description = "Local API backend for TokenTelemetry"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.110",
+    "uvicorn[standard]>=0.27",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+profiling = [
+    "pyinstrument>=4.6.0",
+    "py-spy>=0.3.14",
+    "snakeviz>=2.2.0",
+]
+otel = [
+    "opentelemetry-api>=1.24.0",
+    "opentelemetry-sdk>=1.24.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.24.0",
+]
+dev = [
+    "pyinstrument>=4.6.0",
+    "py-spy>=0.3.14",
+    "snakeviz>=2.2.0",
+    "opentelemetry-api>=1.24.0",
+    "opentelemetry-sdk>=1.24.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.24.0",
+    "pytest>=8.0.0",
+]
+
+[tool.setuptools]
+# The backend is a flat set of modules run directly as `python main.py`, not an
+# installed application. These entries let `pip install -e "backend[dev]"`
+# resolve the sources without changing how the server is launched.
+py-modules = [
+    "agent_retention",
+    "billing_mode",
+    "billing_route",
+    "harness_config",
+    "history_store",
+    "insights",
+    "main",
+    "notifications",
+    "power_config",
+    "power_meter",
+    "pricing",
+    "pricing_sync",
+    "profiling",
+    "summaries",
+    "telemetry",
+    "tt_paths",
+]
+packages = ["summarizers"]
