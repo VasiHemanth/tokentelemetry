@@ -20,6 +20,8 @@ import json
 from pathlib import Path
 from typing import Optional
 
+from profiling import profile_function
+
 PRICING_UPDATED = "2026-05-17"
 
 # Build-time pricing dataset (models.dev), refreshed maintainer/CI-side and
@@ -282,6 +284,7 @@ def _normalize_model_id(model: str) -> str:
     return m
 
 
+@profile_function(min_ms=1.0)
 def calculate_cost(
     model_name: Optional[str],
     input_tokens: int,

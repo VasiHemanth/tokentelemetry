@@ -22,6 +22,7 @@ from harness_config import (
 )
 import notifications as notif
 from tt_paths import data_dir
+from profiling import ProfilingMiddleware, profile_function
 
 def _aware(dt):
     """Ensure datetime is timezone-aware UTC. Naive inputs are assumed to be UTC."""
@@ -221,6 +222,8 @@ class RemoteAuthMiddleware(BaseHTTPMiddleware):
             content={"detail": "Remote access requires an access token.", "auth": "token"},
         )
 
+
+app.add_middleware(ProfilingMiddleware)
 
 app.add_middleware(RemoteAuthMiddleware)
 
@@ -2307,6 +2310,7 @@ def _attach_tool_usage(sess: Dict[str, Any], tool_counts: Dict[str, int],
         ]
 
 
+@profile_function
 def _claude_subagent_usage(session_file: Path, sid: str) -> Optional[Dict[str, Any]]:
     """Roll up subagent (Task/Agent tool) usage for one Claude Code session.
 
@@ -2413,6 +2417,7 @@ def _claude_subagent_usage(session_file: Path, sid: str) -> Optional[Dict[str, A
     }
 
 
+@profile_function
 def _scan_sessions_sync():
     sessions = []
     aliases = _load_project_aliases()
@@ -3892,6 +3897,7 @@ async def invalidate_cache():
 
 
 @app.get("/sessions/{session_id}")
+@profile_function
 async def get_session_detail(session_id: str, agent: str):
     if agent == "claude":
         files = list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl")) or list(CLAUDE_DIR.glob(f"sessions/{session_id}.json"))
@@ -5354,6 +5360,7 @@ def _session_in_filters(s: Dict[str, Any], from_b: Optional[str], to_b: Optional
 
 
 @app.get("/analytics")
+@profile_function
 async def get_analytics(
     from_: Optional[str] = Query(None, alias="from"),
     to: Optional[str] = Query(None),
