@@ -103,12 +103,21 @@ if [[ -n "$PID" && ! "$PID" =~ ^[0-9]+$ ]]; then
   die "--pid must be a numeric process id, got '$PID'"
 fi
 
-# Resolve py-spy from PATH first, then the backend virtualenv.
+# Resolve py-spy from PATH first, then the backend virtualenv, then user site bin dirs.
 PY_SPY=""
 if command -v py-spy >/dev/null 2>&1; then
   PY_SPY="$(command -v py-spy)"
 elif [[ -x "$REPO_ROOT/backend/venv/bin/py-spy" ]]; then
   PY_SPY="$REPO_ROOT/backend/venv/bin/py-spy"
+elif [[ -x "$HOME/.local/bin/py-spy" ]]; then
+  PY_SPY="$HOME/.local/bin/py-spy"
+else
+  for candidate in "$HOME"/Library/Python/*/bin/py-spy; do
+    if [[ -x "$candidate" ]]; then
+      PY_SPY="$candidate"
+      break
+    fi
+  done
 fi
 
 if [[ -z "$PY_SPY" ]]; then
