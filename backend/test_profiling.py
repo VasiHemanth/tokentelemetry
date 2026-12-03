@@ -40,6 +40,7 @@ from main import app  # noqa: E402
 # Helpers
 # --------------------------------------------------------------------------- #
 
+_SENTINEL = object()
 _PROFILE_ENV_VARS = [
     "TT_PROFILE",
     "TT_PROFILE_FUNCS",
@@ -244,7 +245,8 @@ def test_normal_request_adds_server_timing():
 
 def test_profile_true_returns_html_fallback():
     _clear_profiling_env()
-    _remove_fake_pyinstrument()  # force the stdlib cProfile path
+    prev = sys.modules.get("pyinstrument", _SENTINEL)
+    sys.modules["pyinstrument"] = None  # force ImportError for the stdlib cProfile fallback
     _set("TT_PROFILE", "1")
     try:
         status, hdrs, body = _get("GET", "/pricing", query=b"profile=true")
@@ -255,6 +257,10 @@ def test_profile_true_returns_html_fallback():
         assert b"pip install -r backend/requirements-dev.txt" in body
         assert b"pyinstrument" in body.lower()
     finally:
+        if prev is _SENTINEL:
+            sys.modules.pop("pyinstrument", None)
+        else:
+            sys.modules["pyinstrument"] = prev
         _clear_profiling_env()
 
 
@@ -470,6 +476,8 @@ def test_min_ms_override_zero():
 def test_trace_span_graceful_degradation():
     reset_otel_for_testing()
     _set("TT_OTEL", "1")
+    prev = sys.modules.get("opentelemetry", _SENTINEL)
+    sys.modules["opentelemetry"] = None  # force ImportError to test missing-package path
     lg, handler = _capture()
     try:
         with trace_span("unit.test") as span:
@@ -479,6 +487,10 @@ def test_trace_span_graceful_degradation():
         messages = _messages(handler)
         assert sum("opentelemetry is not installed" in m for m in messages) == 1
     finally:
+        if prev is _SENTINEL:
+            sys.modules.pop("opentelemetry", None)
+        else:
+            sys.modules["opentelemetry"] = prev
         _release(lg, handler)
         _set("TT_OTEL", None)
         reset_otel_for_testing()
