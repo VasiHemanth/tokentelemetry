@@ -40,7 +40,7 @@ def summary_db(tmp_path, monkeypatch):
 
 
 def _wire(monkeypatch, events, *, summarizer_works: bool, headline: str = "fresh"):
-    async def _detail(session_id, agent):
+    def _detail(session_id, agent):
         return events
 
     async def _meta(session_id, agent):
@@ -55,7 +55,7 @@ def _wire(monkeypatch, events, *, summarizer_works: bool, headline: str = "fresh
                 raise main.SummarizerError("backend is down")
             return '{"intent_outcome": "%s"}' % headline
 
-    monkeypatch.setattr(main, "get_session_detail", _detail)
+    monkeypatch.setattr(main, "_load_session_detail", _detail)
     monkeypatch.setattr(main, "_session_meta", _meta)
     monkeypatch.setattr(main, "get_summarizer", lambda *a, **k: _Stub())
     monkeypatch.setattr(summaries, "load_config", lambda: {

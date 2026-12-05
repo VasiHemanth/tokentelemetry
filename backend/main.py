@@ -1,6 +1,8 @@
 from fastapi import FastAPI, Body, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from anyio import CapacityLimiter
+from anyio.to_thread import run_sync
 import os
 import re
 import hmac
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Dict, Any, Set, Iterable, Tuple
 from pydantic import BaseModel
 from datetime import datetime, timezone, timedelta, time as _dtime
+from threading import Lock
 from urllib.parse import unquote, quote
 
 from harness_config import (
@@ -3249,6 +3252,7 @@ _UPDATE_CACHE_TTL = 60 * 60       # 1 hour — quick enough that hotfixes
                                   # propagate same-day, infrequent enough to
                                   # not hammer GitHub on dashboard reloads.
 _UPDATE_FETCH_TIMEOUT = 5         # seconds
+_UPDATE_CHECK_LIMITER = CapacityLimiter(1)
 
 
 def _local_commit() -> Optional[str]:
@@ -3441,6 +3445,10 @@ async def get_version():
     """Banner data: how far behind the local checkout is + 1-3 curated bullets
     about what's in the update. Disable via the Settings toggle or, to enforce
     it for everyone, TT_NO_UPDATE_CHECK=1."""
+    return await run_sync(_get_version, limiter=_UPDATE_CHECK_LIMITER)
+
+
+def _get_version():
     current = _local_commit()
     base: Dict[str, Any] = {
         "current": current,
@@ -3529,12 +3537,12 @@ def _list_available_agents() -> list:
 
 
 @app.get("/agents")
-async def get_available_agents():
+def get_available_agents():
     return _list_available_agents()
 
 
 @app.get("/agents/panels")
-async def get_agent_panel_summary():
+def get_agent_panel_summary():
     """How many harness panels sit behind each agent tile.
 
     Lets the dashboard link only the agents that have something to show, and put
@@ -3544,7 +3552,7 @@ async def get_agent_panel_summary():
 
 
 @app.get("/agents/{agent}/panel")
-async def get_agent_panel(agent: str, fresh: bool = False):
+def get_agent_panel(agent: str, fresh: bool = False):
     """Everything THIS agent keeps on disk that the session scan doesn't show.
 
     Codex's cron schedules, Claude's background-job fleet and subscription
@@ -10370,6 +10378,7 @@ async def invalidate_cache():
 # changes the instant the file is appended to, so a live session never goes stale.
 _SESSION_DETAIL_CACHE: Dict[str, Tuple[Tuple[int, int], List[Dict[str, Any]]]] = {}
 _SESSION_DETAIL_CACHE_MAX = 16
+_SESSION_DETAIL_CACHE_LOCK = Lock()
 
 
 def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
@@ -10383,7 +10392,8 @@ def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
         stamp = None
     key = str(path)
     if stamp is not None:
-        hit = _SESSION_DETAIL_CACHE.get(key)
+        with _SESSION_DETAIL_CACHE_LOCK:
+            hit = _SESSION_DETAIL_CACHE.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
     events: List[Dict[str, Any]] = []
@@ -10406,9 +10416,10 @@ def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
                     pass
             events.append(data)
     if stamp is not None:
-        if key not in _SESSION_DETAIL_CACHE and len(_SESSION_DETAIL_CACHE) >= _SESSION_DETAIL_CACHE_MAX:
-            _SESSION_DETAIL_CACHE.pop(next(iter(_SESSION_DETAIL_CACHE)))
-        _SESSION_DETAIL_CACHE[key] = (stamp, events)
+        with _SESSION_DETAIL_CACHE_LOCK:
+            if key not in _SESSION_DETAIL_CACHE and len(_SESSION_DETAIL_CACHE) >= _SESSION_DETAIL_CACHE_MAX:
+                _SESSION_DETAIL_CACHE.pop(next(iter(_SESSION_DETAIL_CACHE)))
+            _SESSION_DETAIL_CACHE[key] = (stamp, events)
     return events
 
 
@@ -10528,6 +10539,10 @@ def _canonicalize_codex_trace(events: List[Dict[str, Any]]) -> List[Dict[str, An
 
 @app.get("/sessions/{session_id}")
 async def get_session_detail(session_id: str, agent: str, raw: bool = False):
+    return await _asyncio.to_thread(_load_session_detail, session_id, agent, raw=raw)
+
+
+def _load_session_detail(session_id: str, agent: str, *, raw: bool = False):
     if agent == "claude":
         files = list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl")) or list(CLAUDE_DIR.glob(f"sessions/{session_id}.json"))
         if not files: return {"error": "Not found"}
@@ -12595,7 +12610,7 @@ async def put_power_config(payload: dict = Body(...)):
 
 
 @app.get("/config/power/meter")
-async def get_power_meter():
+def get_power_meter():
     """What real power measurement is possible here, plus a live reading if any.
 
     `capability` explains the platform situation to the UI (e.g. Apple Silicon on
@@ -12607,7 +12622,7 @@ async def get_power_meter():
 
 
 @app.post("/config/power/calibrate")
-async def calibrate_power():
+def calibrate_power():
     """Sample real power for a few seconds and return it as a SUGGESTION.
 
     Does NOT persist — the UI fills the loadWatts field with the value for the
@@ -14220,6 +14235,9 @@ from fastapi import Body, HTTPException
 from summarizers import get_summarizer, available_summarizers, SummarizerError, KNOWN_BACKENDS
 import summaries as _summaries
 
+_SUMMARIZER_LIMITER = CapacityLimiter(1)
+_SUMMARIZER_CONFIG_UPDATE_LOCK = Lock()
+
 async def _session_meta(session_id: str, agent: str):
     for s in await get_sessions_cached():
         if s["id"] == session_id and (not agent or s["agent"] == agent):
@@ -14232,17 +14250,17 @@ async def _session_meta(session_id: str, agent: str):
     return None
 
 @app.get("/summarizer/available")
-async def summarizer_available():
+def summarizer_available():
     return {"backends": [
         {"name": s.name, "display_name": s.display_name} for s in available_summarizers()
     ]}
 
 @app.get("/config/summarizer")
-async def get_summarizer_config():
+def get_summarizer_config():
     return _summaries.load_config()
 
 @app.put("/config/summarizer")
-async def put_summarizer_config(cfg: dict = Body(...)):
+def put_summarizer_config(cfg: dict = Body(...)):
     # Reject an unknown backend up front rather than persisting garbage that
     # silently disables every future summarizer call (#57). Validated against
     # the live registry so all real backends (gemini/antigravity/qwen/
@@ -14253,18 +14271,19 @@ async def put_summarizer_config(cfg: dict = Body(...)):
             status_code=400,
             detail=f"unknown summarizer backend {backend!r}; expected one of {sorted(KNOWN_BACKENDS)}",
         )
-    saved = _summaries.save_config(cfg)
-    try:
-        _telemetry.update_context(
-            summarizer_backend=(saved.get("backend") if saved.get("enabled") else "none") or "none"
-        )
-    except Exception:
-        pass
+    with _SUMMARIZER_CONFIG_UPDATE_LOCK:
+        saved = _summaries.save_config(cfg)
+        try:
+            _telemetry.update_context(
+                summarizer_backend=(saved.get("backend") if saved.get("enabled") else "none") or "none"
+            )
+        except Exception:
+            pass
     return saved
 
 
 @app.get("/summarizer/ollama/models")
-async def list_ollama_models():
+def list_ollama_models():
     """Enumerate the local Ollama model registry. Used by the settings UI to
     let the user pick which model summarizes their traces."""
     from summarizers.ollama import list_installed_models
@@ -14286,6 +14305,10 @@ async def test_openai_compat(cfg: dict = Body(...)):
     the settings UI can confirm the server is reachable before saving. Accepts
     the same shape as the config (top-level ``model`` + ``openai_compat`` block,
     or a bare openai_compat dict)."""
+    return await run_sync(_test_openai_compat, cfg, limiter=_SUMMARIZER_LIMITER)
+
+
+def _test_openai_compat(cfg: dict):
     from summarizers.openai_compat import OpenAICompatSummarizer
     from summarizers.errors import classify as _classify_err
 
@@ -14303,25 +14326,40 @@ async def test_openai_compat(cfg: dict = Body(...)):
 
 
 @app.get("/sessions/{session_id}/summary")
-async def get_summary(session_id: str):
+def get_summary(session_id: str):
     cached = _summaries.get_cached(session_id)
     return {"summary": cached}
 
 @app.post("/sessions/{session_id}/summary")
 async def make_summary(session_id: str, agent: str, force: bool = False):
-    detail = await get_session_detail(session_id, agent)
+    events, chash, cached = await _asyncio.to_thread(_load_summary_inputs, session_id, agent)
+    if cached and not force and cached.get("content_hash") == chash and cached.get("narrative"):
+        return {"summary": {**cached, "stale": False}}
+
+    meta = await _session_meta(session_id, agent) or {"agent": agent}
+    return await run_sync(
+        _generate_summary, session_id, agent, events, chash, meta, force,
+        limiter=_SUMMARIZER_LIMITER,
+    )
+
+
+def _load_summary_inputs(session_id: str, agent: str):
+    detail = _load_session_detail(session_id, agent)
     if isinstance(detail, dict) and detail.get("error"):
         raise HTTPException(status_code=404, detail=detail.get("error", "session not found"))
     events = _summaries.normalize_detail(detail)
     if not events:
         raise HTTPException(status_code=422, detail="no trace content to summarize")
 
-    chash = _summaries.content_hash(session_id, events)
+    return events, _summaries.content_hash(session_id, events), _summaries.get_cached(session_id)
+
+
+def _generate_summary(session_id: str, agent: str, events, chash: str, meta, force: bool):
+    # A queued request may now have a cached summary from the preceding request.
     cached = _summaries.get_cached(session_id)
     if cached and not force and cached.get("content_hash") == chash and cached.get("narrative"):
         return {"summary": {**cached, "stale": False}}
 
-    meta = await _session_meta(session_id, agent) or {"agent": agent}
     brief = _summaries.condense_trace(events, meta)
 
     cfg = _summaries.load_config()
@@ -14332,7 +14370,7 @@ async def make_summary(session_id: str, agent: str, force: bool = False):
         sm = get_summarizer(backend_name, cfg.get("model"), cfg.get("openai_compat"))
         if sm and sm.is_available():
             try:
-                raw = await _asyncio.to_thread(sm.summarize, _summaries.build_prompt(brief))
+                raw = sm.summarize(_summaries.build_prompt(brief))
                 narrative = _summaries.parse_narrative(raw)
             except SummarizerError as e:
                 gen_error = str(e)

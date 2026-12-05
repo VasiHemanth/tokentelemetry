@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import logging
 import time
+from threading import Lock
 from typing import Any, Callable, Dict
 
 from . import claude, clis, codex, copilot, grok, hermes, ides, zcode
@@ -78,6 +79,8 @@ def has_panel(agent: str) -> bool:
 # Deliberately in-memory: this is a derived view, not state worth persisting.
 _TTL_SEC = 60.0
 _cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+_cache_lock = Lock()
+_cache_generation = 0
 
 
 def build_panel(agent: str, *, fresh: bool = False,
@@ -98,23 +101,30 @@ def build_panel(agent: str, *, fresh: bool = False,
         return doc
 
     key = agent if with_disk else f"{agent}:nodisk"
-    now = time.monotonic()
-    if not fresh:
+    with _cache_lock:
+        now = time.monotonic()
+        generation = _cache_generation
         hit = _cache.get(key)
-        if hit and (now - hit[0]) < _TTL_SEC:
+        if not fresh and hit and (now - hit[0]) < _TTL_SEC:
             return hit[1]
     try:
         doc = builder(with_disk=with_disk)
     except Exception:
         logger.warning("panel build failed for %s", agent, exc_info=True)
         doc = not_installed(agent)
-    _cache[key] = (now, doc)
+    with _cache_lock:
+        hit = _cache.get(key)
+        if generation == _cache_generation and (hit is None or hit[0] <= now):
+            _cache[key] = (now, doc)
     return doc
 
 
 def invalidate() -> None:
     """Drop cached panels. Called by the existing /cache/invalidate endpoint."""
-    _cache.clear()
+    global _cache_generation
+    with _cache_lock:
+        _cache_generation += 1
+        _cache.clear()
 
 
 def panel_summary() -> Dict[str, int]:

@@ -15,6 +15,7 @@ import sqlite3
 import time
 from collections import Counter
 from pathlib import Path
+from threading import Lock
 from typing import Any, Dict, List, Optional
 
 from tt_paths import data_dir
@@ -22,6 +23,7 @@ from tt_paths import data_dir
 TT_HOME = data_dir()
 _DB_PATH = TT_HOME / "summaries.db"
 _CONFIG_PATH = TT_HOME / "summarizer.json"
+_CONFIG_LOCK = Lock()
 
 # Tool names whose input names a file we should record as "touched".
 _FILE_TOOLS = {
@@ -883,7 +885,8 @@ def _coerce_openai_compat(raw: Any) -> Dict[str, Any]:
 
 def load_config() -> Dict[str, Any]:
     try:
-        return json.loads(_CONFIG_PATH.read_text())
+        with _CONFIG_LOCK:
+            return json.loads(_CONFIG_PATH.read_text())
     except (OSError, json.JSONDecodeError):
         return {"enabled": False, "backend": None, "model": None}
 
@@ -900,5 +903,6 @@ def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
     # tuning survives a backend switch.
     if cfg.get("openai_compat") is not None or out["backend"] == "openai_compat":
         out["openai_compat"] = _coerce_openai_compat(cfg.get("openai_compat"))
-    _CONFIG_PATH.write_text(json.dumps(out, indent=2))
+    with _CONFIG_LOCK:
+        _CONFIG_PATH.write_text(json.dumps(out, indent=2))
     return out
