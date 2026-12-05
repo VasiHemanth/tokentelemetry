@@ -924,6 +924,8 @@ def _qoder_stats(path: Path) -> Optional[Dict[str, Any]]:
     out: Dict[str, Any] = {
         "id": path.stem, "model": None, "branch": "", "turns": 0,
         "credits": 0.0, "display": "", "version": None, "mtime": None,
+        "tokens": {"input": 0, "output": 0, "cached": 0,
+                   "cache_creation": 0, "total": 0},
     }
     try:
         out["mtime"] = path.stat().st_mtime
@@ -945,6 +947,19 @@ def _qoder_stats(path: Path) -> Optional[Dict[str, Any]]:
                 if isinstance(row.get("version"), str) and row["version"]:
                     out["version"] = row["version"]
                 rtype = row.get("type")
+                # Compaction snapshot carries the transcript's only real token
+                # counts and its own credit spend; it has no message.usage.
+                compact = row.get("compactUsage")
+                if isinstance(compact, dict):
+                    c = compact.get("credits")
+                    if isinstance(c, (int, float)) and not isinstance(c, bool):
+                        out["credits"] += float(c)
+                    tok = out["tokens"]
+                    tok["input"] += int(compact.get("input_tokens") or 0)
+                    tok["output"] += int(compact.get("output_tokens") or 0)
+                    tok["cached"] += int(compact.get("cache_read_input_tokens") or 0)
+                    tok["cache_creation"] += int(compact.get("cache_creation_input_tokens") or 0)
+                    tok["total"] = tok["input"] + tok["output"] + tok["cached"]
                 if rtype == "assistant":
                     msg = row.get("message") or {}
                     out["turns"] += 1
@@ -1020,17 +1035,18 @@ def _qoder_ide_titles() -> Dict[str, Dict[str, Any]]:
     return out
 
 
-def _qoder_disk(cli: Path, ide: Path) -> Optional[Dict[str, Any]]:
-    """Footprint across BOTH Qoder roots.
+def _qoder_disk(cli: Path, ide: Optional[Path]) -> Optional[Dict[str, Any]]:
+    """Footprint for one Qoder edition's CLI tree plus its IDE store.
 
-    The CLI tree under ~/.qoder is the smaller half; the Electron store in
-    Application Support is usually twice its size. Reporting only the dotfile
-    root would understate the agent by about two thirds.
+    The CLI tree under ~/.qoder (or ~/.qoder-cn) is the smaller half; the
+    Electron store in Application Support is usually twice its size. Reporting
+    only the dotfile root would understate the agent by about two thirds.
+    ``ide`` is ``None`` for editions with no shared IDE store (the CN build).
     """
     doc = _simple_disk(cli)
     if doc is None:
         return None
-    if ide.is_dir():
+    if ide is not None and ide.is_dir():
         size, complete = dir_size(ide)
         doc["total_bytes"] += size
         doc["total_human"] = human_bytes(doc["total_bytes"])
@@ -1041,23 +1057,24 @@ def _qoder_disk(cli: Path, ide: Path) -> Optional[Dict[str, Any]]:
     return doc
 
 
-def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
-    """Qoder: credits, sessions and delegation from its Claude-shaped JSONL.
+def _build_qoder(agent_id: str, cli_root: Path, ide_dir: Optional[Path],
+                 with_disk: bool) -> Dict[str, Any]:
+    """Shared body for the international ``qoder`` and CN ``qoder-cn`` panels.
 
     Everything money-shaped here is denominated in CREDITS. Qoder writes an
     Anthropic-shaped `usage` block whose token counters are all zero and puts
     the real figure in `credits`, so a credit total is the only spend this
     harness actually records.
 
-    Reads no credential: ~/.qoder/.auth, auth.v1.dat, auth.machine-id and the
-    IDE's byok_model_credentials / mcp_oauth_credentials tables are never
-    opened. `.qoder-app-status.json` holds the account holder's name and email
-    and is deliberately not read at all.
+    Reads no credential: ~/.qoder(.cn)/.auth, auth.v1.dat, auth.machine-id and
+    the IDE's byok_model_credentials / mcp_oauth_credentials tables are never
+    opened. The app-status file holds the account holder's name and email and
+    is deliberately not read at all.
     """
-    root = paths.QODER_DIR
-    projects = root / "projects"
-    if not projects.is_dir():
-        return not_installed("qoder")
+    project_root = cli_root / "projects"
+    if not project_root.is_dir():
+        return not_installed(agent_id)
+    root = cli_root
 
     sections: List[Dict[str, Any]] = []
     ide_titles = safe(lambda: _qoder_ide_titles(), "qoder ide titles") or {}
@@ -1067,7 +1084,8 @@ def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
     delegated_credits = 0.0
     spawns = 0
     version = None
-    for transcript in sorted(projects.glob("*/*.jsonl")):
+    transcripts = list(project_root.glob("*/*.jsonl"))
+    for transcript in sorted(transcripts):
         stats = safe(lambda p=transcript: _qoder_stats(p), "qoder session")
         if not stats:
             continue
@@ -1092,7 +1110,7 @@ def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
     if rows:
         rows.sort(key=lambda r: r[6] or "", reverse=True)
         sections.append(section(
-            "table", "Sessions", tilde(projects),
+            "table", "Sessions", tilde(project_root),
             columns=["Session", "Model", "Branch", "Turns", "Credits",
                      "Delegated", "Updated"],
             rows=rows[:40], total=len(rows),
@@ -1105,7 +1123,7 @@ def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
         combined = total_credits + delegated_credits
         share = (delegated_credits / combined * 100.0) if combined else 0.0
         sections.append(section(
-            "meter", "Credit spend", tilde(projects),
+            "meter", "Credit spend", tilde(project_root),
             meters=[
                 meter("Delegated to subagents", share,
                       detail=f"{delegated_credits:.2f} of {combined:.2f} credits "
@@ -1142,11 +1160,11 @@ def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
 
     not_avail = [
         unavailable("tokens",
-            "Qoder records no token counts. Every turn carries an "
-            "Anthropic-shaped usage block whose input, output and cache "
-            "counters are all zero, and bills in credits instead — so the "
-            "0 tokens and $0.00 shown elsewhere are what Qoder reports, not a "
-            "failed scan. The credit figures above are the real spend."),
+            "Ordinary Qoder turns report zero input/output/cache counters "
+            "and bill in credits. The only real token counts live on the "
+            "auto-compaction snapshot row; when one exists those snapshot "
+            "tokens are shown, otherwise the zeros are what Qoder reports, "
+            "not a failed scan. The credit figures are the real spend."),
         unavailable("models",
             "Model ids stay opaque. Qoder reports internal names such as "
             "qmodel_38max, and its catalogue at .models/<uid>/catalog-v6 is "
@@ -1160,12 +1178,22 @@ def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
     ]
 
     return panel(
-        "qoder", root, sections=sections, not_available=not_avail,
+        agent_id, root, sections=sections, not_available=not_avail,
         version=version,
-        last_active=iso(newest_mtime([projects])),
-        disk=(safe(lambda: _qoder_disk(root, paths.QODER_IDE_DIR), "qoder disk")
+        last_active=iso(newest_mtime([project_root])),
+        disk=(safe(lambda: _qoder_disk(cli_root, ide_dir), "qoder disk")
               if with_disk else None),
     )
+
+
+def build_qoder(*, with_disk: bool = True) -> Dict[str, Any]:
+    """International Qoder (~/.qoder)."""
+    return _build_qoder("qoder", paths.QODER_DIR, paths.QODER_IDE_DIR, with_disk)
+
+
+def build_qoder_cn(*, with_disk: bool = True) -> Dict[str, Any]:
+    """Mainland-China Qoder edition (~/.qoder-cn). Same transcript shape."""
+    return _build_qoder("qoder-cn", paths.QODER_CN_DIR, None, with_disk)
 
 
 # --- SmallCode --------------------------------------------------------------

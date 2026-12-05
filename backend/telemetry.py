@@ -197,6 +197,7 @@ _KNOWN_AGENTS = {
     "claude", "codex", "gemini", "antigravity", "qwen", "vibe",
     "cursor", "copilot", "opencode", "hermes", "grok",
     "pi", "cline", "muse", "prime", "smallcode", "dsh", "qoder",
+    "qoder-cn",
     "zcode", "kimi", "omp",
 }
 

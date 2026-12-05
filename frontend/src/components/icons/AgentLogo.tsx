@@ -33,6 +33,7 @@ const COLOR_MARKS = {
   qwen: Qwen.Color,
   copilot: Copilot.Color,
   qoder: Qoder.Color,
+  "qoder-cn": Qoder.Color,
   kimi: Kimi.Color,
 } as const;
 
@@ -46,6 +47,7 @@ export function AgentLogo({ agent, size = 16, decorative = true, className, colo
   // `currentColor` from a container that uses the brand hex would leave them
   // invisible against a background of their own tone.
   const isLightBrand = agent === "grok" || agent === "pi" || agent === "qoder"
+    || agent === "qoder-cn"
     || agent === "zcode" || agent === "kimi" || agent === "omp";
   const brandColor = isLightBrand ? `var(--agent-${agent})` : meta.hex;
   const applyTint = color || isLightBrand;
@@ -74,7 +76,8 @@ export function AgentLogo({ agent, size = 16, decorative = true, className, colo
     case "hermes": return <HermesAgent {...props} />;
     case "grok": return <Grok {...props} />;
     case "cline": return <Cline {...props} />;
-    case "qoder": return <Qoder {...props} />;
+    case "qoder":
+    case "qoder-cn": return <Qoder {...props} />;
     case "zcode": return <ZAI {...props} />;
     case "kimi": return <Kimi {...props} />;
     // OMP has no Lobe mark. Its real brand mark is a filled monochrome glyph

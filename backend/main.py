@@ -1,6 +1,8 @@
 from fastapi import FastAPI, Body, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from anyio import CapacityLimiter
+from anyio.to_thread import run_sync
 import os
 import re
 import hmac
@@ -11,6 +13,7 @@ from pathlib import Path
 from typing import Callable, List, Optional, Dict, Any, Set, Iterable, Tuple
 from pydantic import BaseModel
 from datetime import datetime, timezone, timedelta, time as _dtime
+from threading import Lock
 from urllib.parse import unquote, quote
 
 from harness_config import (
@@ -623,6 +626,13 @@ QODER_IDE_DIR = Path(
     os.environ.get("QODER_IDE_HOME")
     or (HOME / "Library/Application Support/com.qoder.app.stable")
 ).expanduser()
+# Qoder also ships a mainland-China edition under ~/.qoder-cn (launched via the
+# qoderclicn entry). It writes the SAME Claude-shaped JSONL under its own
+# projects/ tree, but is exposed as its own "qoder-cn" agent key so its
+# sessions and credits show on a separate tile. QODER_CN_HOME exists for
+# tests/relocation.
+QODER_CN_DIR = Path(os.environ.get("QODER_CN_HOME") or (HOME / ".qoder-cn")).expanduser()
+QODER_CN_PROJECTS_DIR = QODER_CN_DIR / "projects"
 HF_DIR = HOME / ".cache/huggingface"
 def _opencode_dbs_in(d: Path) -> List[Path]:
     """DB files OpenCode may have written inside data dir ``d``, canonical first.
@@ -3242,6 +3252,7 @@ _UPDATE_CACHE_TTL = 60 * 60       # 1 hour — quick enough that hotfixes
                                   # propagate same-day, infrequent enough to
                                   # not hammer GitHub on dashboard reloads.
 _UPDATE_FETCH_TIMEOUT = 5         # seconds
+_UPDATE_CHECK_LIMITER = CapacityLimiter(1)
 
 
 def _local_commit() -> Optional[str]:
@@ -3434,6 +3445,10 @@ async def get_version():
     """Banner data: how far behind the local checkout is + 1-3 curated bullets
     about what's in the update. Disable via the Settings toggle or, to enforce
     it for everyone, TT_NO_UPDATE_CHECK=1."""
+    return await run_sync(_get_version, limiter=_UPDATE_CHECK_LIMITER)
+
+
+def _get_version():
     current = _local_commit()
     base: Dict[str, Any] = {
         "current": current,
@@ -3506,7 +3521,12 @@ def _list_available_agents() -> list:
     if KIMI_SESSIONS_DIR.is_dir(): agents.append("kimi")
     # projects/, not the root: Qoder's installer creates ~/.qoder before the
     # first session exists, so the root alone would advertise an empty agent.
-    if QODER_PROJECTS_DIR.is_dir(): agents.append("qoder")
+    # The mainland-China edition (~/.qoder-cn) ships as a separate agent key
+    # so its sessions and credits are shown on their own tile.
+    if QODER_PROJECTS_DIR.is_dir():
+        agents.append("qoder")
+    if QODER_CN_PROJECTS_DIR.is_dir():
+        agents.append("qoder-cn")
     # SmallCode traces are project-local; cheaply check only the explicitly
     # configured extra roots here (the full project-derived root set is only
     # known after _scan_sessions_sync runs the other scanners).
@@ -3517,12 +3537,12 @@ def _list_available_agents() -> list:
 
 
 @app.get("/agents")
-async def get_available_agents():
+def get_available_agents():
     return _list_available_agents()
 
 
 @app.get("/agents/panels")
-async def get_agent_panel_summary():
+def get_agent_panel_summary():
     """How many harness panels sit behind each agent tile.
 
     Lets the dashboard link only the agents that have something to show, and put
@@ -3532,7 +3552,7 @@ async def get_agent_panel_summary():
 
 
 @app.get("/agents/{agent}/panel")
-async def get_agent_panel(agent: str, fresh: bool = False):
+def get_agent_panel(agent: str, fresh: bool = False):
     """Everything THIS agent keeps on disk that the session scan doesn't show.
 
     Codex's cron schedules, Claude's background-job fleet and subscription
@@ -6046,6 +6066,12 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
     billable_turns = 0
     assistant_turns = 0
     context_ratio: Optional[float] = None
+    # Ordinary turns leave every token counter at zero; the only place Qoder
+    # persists real token counts is the auto-compaction snapshot row
+    # (`compactUsage`). Accumulate whatever is actually recorded instead of
+    # forcing an honest zero everywhere.
+    tok_in = tok_out = tok_cached = tok_cache_write = 0
+    pre_compact: Optional[int] = None
     first_text = ""
     last_prompt = ""
     first_ts: Optional[datetime] = None
@@ -6085,6 +6111,22 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
                     last_ts = stamp if last_ts is None else max(last_ts, stamp)
 
                 rtype = row.get("type")
+                # Compaction snapshot: a `system` row with no `message.usage`.
+                # It carries the only real token counts in the transcript plus
+                # its own credit spend, which the assistant-only scan would
+                # otherwise miss entirely.
+                compact = row.get("compactUsage")
+                if isinstance(compact, dict):
+                    credits += _qoder_num(compact.get("credits"))
+                    tok_in += int(_qoder_num(compact.get("input_tokens")))
+                    tok_out += int(_qoder_num(compact.get("output_tokens")))
+                    tok_cached += int(_qoder_num(compact.get("cache_read_input_tokens")))
+                    tok_cache_write += int(_qoder_num(compact.get("cache_creation_input_tokens")))
+                compact_meta = row.get("compactMetadata")
+                if isinstance(compact_meta, dict) and isinstance(
+                        compact_meta.get("preTokens"), (int, float)) \
+                        and not isinstance(compact_meta.get("preTokens"), bool):
+                    pre_compact = int(compact_meta["preTokens"])
                 if rtype == "workspace-directories":
                     dirs = row.get("directories") or []
                     if not cwd and dirs and isinstance(dirs[0], str):
@@ -6145,6 +6187,12 @@ def _qoder_parse_session(path: Path) -> Optional[Dict[str, Any]]:
         "skills_available": sorted(skills),
         "mcp_servers": sorted(servers),
         "hook_events": hooks,
+        "tokens": {
+            "input": tok_in, "output": tok_out, "cached": tok_cached,
+            "cache_creation": tok_cache_write, "reasoning": 0,
+            "total": tok_in + tok_out + tok_cached,
+        },
+        "pre_compact_tokens": pre_compact,
     }
 
 
@@ -6244,8 +6292,22 @@ def _qoder_ide_sessions() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _qoder_project_roots() -> List[Path]:
+    """Existing Qoder transcript roots: international (~/.qoder) and CN (~/.qoder-cn).
+
+    Both editions write the same ``projects/<slug>/<uuid>.jsonl`` layout. The
+    list is de-duplicated and filtered to directories that actually exist, so
+    an uninstalled edition is a silent no-op rather than a glob error.
+    """
+    roots: List[Path] = []
+    for d in (QODER_PROJECTS_DIR, QODER_CN_PROJECTS_DIR):
+        if d.is_dir() and d not in roots:
+            roots.append(d)
+    return roots
+
+
 def _scan_qoder_sessions() -> List[Dict[str, Any]]:
-    """Scan Qoder sessions under ~/.qoder/projects/.
+    """Scan Qoder sessions under ~/.qoder/projects/ (and ~/.qoder-cn/projects/).
 
     Layout: projects/<slugged-cwd>/<session-uuid>.jsonl, with child transcripts
     one level deeper at projects/<slugged-cwd>/<session-uuid>/subagents/*.jsonl.
@@ -6265,14 +6327,20 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
     Under billing_mode "subscription" a $0.00 cost is the correct reading, not
     a missing value.
     """
-    if not QODER_PROJECTS_DIR.is_dir():
+    roots = _qoder_project_roots()
+    if not roots:
         return []
 
     aliases = _load_project_aliases()
     ide = _qoder_ide_sessions()
     out: List[Dict[str, Any]] = []
 
-    for transcript in sorted(QODER_PROJECTS_DIR.glob("*/*.jsonl")):
+    transcripts: List[tuple] = []
+    for root in roots:
+        agent_id = "qoder-cn" if root == QODER_CN_PROJECTS_DIR else "qoder"
+        for transcript in root.glob("*/*.jsonl"):
+            transcripts.append((transcript, agent_id))
+    for transcript, agent_id in sorted(transcripts, key=lambda item: item[0]):
         parsed = _qoder_parse_session(transcript)
         if not parsed:
             continue
@@ -6304,6 +6372,7 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
             "skills_available": parsed["skills_available"],
             "mcp_servers": parsed["mcp_servers"],
             "hook_events": parsed["hook_events"],
+            "pre_compact_tokens": parsed["pre_compact_tokens"],
         }
         for key in ("session_kind", "product_mode", "duration_ms", "turn_count"):
             if key in meta:
@@ -6311,17 +6380,18 @@ def _scan_qoder_sessions() -> List[Dict[str, Any]]:
 
         sess: Dict[str, Any] = {
             "id": sid,
-            "agent": "qoder",
+            "agent": agent_id,
             "project": aliases.get(parsed["project"], parsed["project"]),
             "timestamp": parsed["timestamp"],
             "display": display,
             "text": parsed["display"],
-            # Not a scan failure: Qoder records no token counts at all.
-            "tokens": {"input": 0, "output": 0, "cached": 0,
-                       "cache_creation": 0, "reasoning": 0, "total": 0},
+            # Ordinary Qoder turns report zero token counters; the only real
+            # counts come from the compaction snapshot, so the totals below are
+            # whatever the transcript actually recorded (often still all zero).
+            "tokens": parsed["tokens"],
             "cost": 0.0,
             "model": parsed["model"],
-            "provider": "qoder",
+            "provider": agent_id,
             "mcp_tools": [t for t in parsed["tool_counts"] if t.startswith("mcp")],
             "has_plan": False,
             "plans": [],
@@ -6562,14 +6632,18 @@ def _scan_zcode_sessions() -> List[Dict[str, Any]]:
     return sessions
 
 
-def _qoder_session_file(session_id: str) -> Optional[Path]:
-    """Locate one Qoder transcript by session id."""
-    if not QODER_PROJECTS_DIR.is_dir() or not session_id:
+def _qoder_session_file(session_id: str, agent: str = "qoder") -> Optional[Path]:
+    """Locate one Qoder transcript by session id, scoped to its edition root."""
+    if not session_id:
         return None
     if "/" in session_id or "\\" in session_id or ".." in session_id:
         return None
-    for match in QODER_PROJECTS_DIR.glob(f"*/{session_id}.jsonl"):
-        return match
+    roots = [QODER_CN_PROJECTS_DIR] if agent == "qoder-cn" else _qoder_project_roots()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for match in root.glob(f"*/{session_id}.jsonl"):
+            return match
     return None
 
 
@@ -6982,7 +7056,8 @@ def _opencode_resolve_model(val):
 # .meta.json naming the agent type and the task — spend per child is real, but
 # denominated in credits rather than tokens.
 _DELEGATION_CAPABLE_AGENTS = {"claude", "cursor", "opencode", "hermes",
-                              "grok", "codex", "antigravity", "cline", "qoder"}
+                              "grok", "codex", "antigravity", "cline", "qoder",
+                              "qoder-cn"}
 
 
 # content is JSON-escaped inside the INVOKE_SUBAGENT step record, so the quote
@@ -10303,6 +10378,7 @@ async def invalidate_cache():
 # changes the instant the file is appended to, so a live session never goes stale.
 _SESSION_DETAIL_CACHE: Dict[str, Tuple[Tuple[int, int], List[Dict[str, Any]]]] = {}
 _SESSION_DETAIL_CACHE_MAX = 16
+_SESSION_DETAIL_CACHE_LOCK = Lock()
 
 
 def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
@@ -10316,7 +10392,8 @@ def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
         stamp = None
     key = str(path)
     if stamp is not None:
-        hit = _SESSION_DETAIL_CACHE.get(key)
+        with _SESSION_DETAIL_CACHE_LOCK:
+            hit = _SESSION_DETAIL_CACHE.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
     events: List[Dict[str, Any]] = []
@@ -10339,9 +10416,10 @@ def _parse_session_jsonl_cached(path: Path) -> List[Dict[str, Any]]:
                     pass
             events.append(data)
     if stamp is not None:
-        if key not in _SESSION_DETAIL_CACHE and len(_SESSION_DETAIL_CACHE) >= _SESSION_DETAIL_CACHE_MAX:
-            _SESSION_DETAIL_CACHE.pop(next(iter(_SESSION_DETAIL_CACHE)))
-        _SESSION_DETAIL_CACHE[key] = (stamp, events)
+        with _SESSION_DETAIL_CACHE_LOCK:
+            if key not in _SESSION_DETAIL_CACHE and len(_SESSION_DETAIL_CACHE) >= _SESSION_DETAIL_CACHE_MAX:
+                _SESSION_DETAIL_CACHE.pop(next(iter(_SESSION_DETAIL_CACHE)))
+            _SESSION_DETAIL_CACHE[key] = (stamp, events)
     return events
 
 
@@ -10461,6 +10539,10 @@ def _canonicalize_codex_trace(events: List[Dict[str, Any]]) -> List[Dict[str, An
 
 @app.get("/sessions/{session_id}")
 async def get_session_detail(session_id: str, agent: str, raw: bool = False):
+    return await _asyncio.to_thread(_load_session_detail, session_id, agent, raw=raw)
+
+
+def _load_session_detail(session_id: str, agent: str, *, raw: bool = False):
     if agent == "claude":
         files = list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl")) or list(CLAUDE_DIR.glob(f"sessions/{session_id}.json"))
         if not files: return {"error": "Not found"}
@@ -10815,11 +10897,11 @@ async def get_session_detail(session_id: str, agent: str, raw: bool = False):
             return {"error": "Not found"}
         return _dsh_trace_events(sess_file)
 
-    elif agent == "qoder":
+    elif agent in ("qoder", "qoder-cn"):
         # Qoder writes Claude-shaped JSONL, so _qoder_trace_events filters
         # rather than converts: it drops the harness's own injected context and
         # strips the <system-reminder> prefix from the opening human prompt.
-        sess_file = _qoder_session_file(session_id)
+        sess_file = _qoder_session_file(session_id, agent)
         if not sess_file:
             return {"error": "Not found"}
         return _qoder_trace_events(sess_file)
@@ -11589,12 +11671,12 @@ async def session_delegation(session_id: str, agent: str):
                 "subagents": subagents, "totals": totals,
                 "cost": sum(s["cost"] for s in subagents)}
 
-    if agent == "qoder":
+    if agent in ("qoder", "qoder-cn"):
         # Qoder children sit beside the parent transcript, each with a
         # .meta.json naming the agent type and the task it was given. Their
         # spend is real but denominated in credits, so tokens_recorded is
         # False and the figure to read is delegated_credits.
-        parent_file = _qoder_session_file(session_id)
+        parent_file = _qoder_session_file(session_id, agent)
         if parent_file is None:
             return {"error": "Not found"}
         kids = _qoder_subagents(parent_file.parent / parent_file.stem)
@@ -13723,7 +13805,7 @@ async def put_power_config(payload: dict = Body(...)):
 
 
 @app.get("/config/power/meter")
-async def get_power_meter():
+def get_power_meter():
     """What real power measurement is possible here, plus a live reading if any.
 
     `capability` explains the platform situation to the UI (e.g. Apple Silicon on
@@ -13735,7 +13817,7 @@ async def get_power_meter():
 
 
 @app.post("/config/power/calibrate")
-async def calibrate_power():
+def calibrate_power():
     """Sample real power for a few seconds and return it as a SUGGESTION.
 
     Does NOT persist — the UI fills the loadWatts field with the value for the
@@ -15348,6 +15430,9 @@ from fastapi import Body, HTTPException
 from summarizers import get_summarizer, available_summarizers, SummarizerError, KNOWN_BACKENDS
 import summaries as _summaries
 
+_SUMMARIZER_LIMITER = CapacityLimiter(1)
+_SUMMARIZER_CONFIG_UPDATE_LOCK = Lock()
+
 async def _session_meta(session_id: str, agent: str):
     for s in await get_sessions_cached():
         if s["id"] == session_id and (not agent or s["agent"] == agent):
@@ -15360,17 +15445,17 @@ async def _session_meta(session_id: str, agent: str):
     return None
 
 @app.get("/summarizer/available")
-async def summarizer_available():
+def summarizer_available():
     return {"backends": [
         {"name": s.name, "display_name": s.display_name} for s in available_summarizers()
     ]}
 
 @app.get("/config/summarizer")
-async def get_summarizer_config():
+def get_summarizer_config():
     return _summaries.load_config()
 
 @app.put("/config/summarizer")
-async def put_summarizer_config(cfg: dict = Body(...)):
+def put_summarizer_config(cfg: dict = Body(...)):
     # Reject an unknown backend up front rather than persisting garbage that
     # silently disables every future summarizer call (#57). Validated against
     # the live registry so all real backends (gemini/antigravity/qwen/
@@ -15381,18 +15466,19 @@ async def put_summarizer_config(cfg: dict = Body(...)):
             status_code=400,
             detail=f"unknown summarizer backend {backend!r}; expected one of {sorted(KNOWN_BACKENDS)}",
         )
-    saved = _summaries.save_config(cfg)
-    try:
-        _telemetry.update_context(
-            summarizer_backend=(saved.get("backend") if saved.get("enabled") else "none") or "none"
-        )
-    except Exception:
-        pass
+    with _SUMMARIZER_CONFIG_UPDATE_LOCK:
+        saved = _summaries.save_config(cfg)
+        try:
+            _telemetry.update_context(
+                summarizer_backend=(saved.get("backend") if saved.get("enabled") else "none") or "none"
+            )
+        except Exception:
+            pass
     return saved
 
 
 @app.get("/summarizer/ollama/models")
-async def list_ollama_models():
+def list_ollama_models():
     """Enumerate the local Ollama model registry. Used by the settings UI to
     let the user pick which model summarizes their traces."""
     from summarizers.ollama import list_installed_models
@@ -15414,6 +15500,10 @@ async def test_openai_compat(cfg: dict = Body(...)):
     the settings UI can confirm the server is reachable before saving. Accepts
     the same shape as the config (top-level ``model`` + ``openai_compat`` block,
     or a bare openai_compat dict)."""
+    return await run_sync(_test_openai_compat, cfg, limiter=_SUMMARIZER_LIMITER)
+
+
+def _test_openai_compat(cfg: dict):
     from summarizers.openai_compat import OpenAICompatSummarizer
     from summarizers.errors import classify as _classify_err
 
@@ -15431,25 +15521,40 @@ async def test_openai_compat(cfg: dict = Body(...)):
 
 
 @app.get("/sessions/{session_id}/summary")
-async def get_summary(session_id: str):
+def get_summary(session_id: str):
     cached = _summaries.get_cached(session_id)
     return {"summary": cached}
 
 @app.post("/sessions/{session_id}/summary")
 async def make_summary(session_id: str, agent: str, force: bool = False):
-    detail = await get_session_detail(session_id, agent)
+    events, chash, cached = await _asyncio.to_thread(_load_summary_inputs, session_id, agent)
+    if cached and not force and cached.get("content_hash") == chash and cached.get("narrative"):
+        return {"summary": {**cached, "stale": False}}
+
+    meta = await _session_meta(session_id, agent) or {"agent": agent}
+    return await run_sync(
+        _generate_summary, session_id, agent, events, chash, meta, force,
+        limiter=_SUMMARIZER_LIMITER,
+    )
+
+
+def _load_summary_inputs(session_id: str, agent: str):
+    detail = _load_session_detail(session_id, agent)
     if isinstance(detail, dict) and detail.get("error"):
         raise HTTPException(status_code=404, detail=detail.get("error", "session not found"))
     events = _summaries.normalize_detail(detail)
     if not events:
         raise HTTPException(status_code=422, detail="no trace content to summarize")
 
-    chash = _summaries.content_hash(session_id, events)
+    return events, _summaries.content_hash(session_id, events), _summaries.get_cached(session_id)
+
+
+def _generate_summary(session_id: str, agent: str, events, chash: str, meta, force: bool):
+    # A queued request may now have a cached summary from the preceding request.
     cached = _summaries.get_cached(session_id)
     if cached and not force and cached.get("content_hash") == chash and cached.get("narrative"):
         return {"summary": {**cached, "stale": False}}
 
-    meta = await _session_meta(session_id, agent) or {"agent": agent}
     brief = _summaries.condense_trace(events, meta)
 
     cfg = _summaries.load_config()
@@ -15460,7 +15565,7 @@ async def make_summary(session_id: str, agent: str, force: bool = False):
         sm = get_summarizer(backend_name, cfg.get("model"), cfg.get("openai_compat"))
         if sm and sm.is_available():
             try:
-                raw = await _asyncio.to_thread(sm.summarize, _summaries.build_prompt(brief))
+                raw = sm.summarize(_summaries.build_prompt(brief))
                 narrative = _summaries.parse_narrative(raw)
             except SummarizerError as e:
                 gen_error = str(e)

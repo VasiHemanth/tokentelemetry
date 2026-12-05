@@ -51,6 +51,7 @@ export function AgentBadge({
   // in both themes; the tinted background/border stay on the literal hex
   // (they are translucent and fine in either theme).
   const isLightBrand = agent === "grok" || agent === "pi" || agent === "qoder"
+    || agent === "qoder-cn"
     || agent === "zcode" || agent === "kimi" || agent === "omp";
   const foreground = isLightBrand ? `var(--agent-${agent})` : meta.hex;
   return (

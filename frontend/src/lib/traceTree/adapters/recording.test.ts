@@ -73,7 +73,7 @@ test("structured user evidence survives without a text block, and adjacent Small
 
 
 test("every registered agent has a workspace adapter, including recording-only readers", () => {
-  const agents = ["claude", "codex", "gemini", "antigravity", "qwen", "vibe", "cursor", "copilot", "opencode", "hermes", "grok", "openai_compat", "cline", "smallcode", "pi", "muse", "prime", "dsh", "qoder", "zcode", "kimi", "omp"];
+  const agents = ["claude", "codex", "gemini", "antigravity", "qwen", "vibe", "cursor", "copilot", "opencode", "hermes", "grok", "openai_compat", "cline", "smallcode", "pi", "muse", "prime", "dsh", "qoder", "qoder-cn", "zcode", "kimi", "omp"];
   for (const agent of agents) assert.ok(traceAdapter(agent), `${agent} workspace adapter`);
 });
 
