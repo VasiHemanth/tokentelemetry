@@ -133,6 +133,44 @@ jobs:
           fi
           python -m pytest backend -q -p no:cacheprovider "${deselect[@]}"
 
+  recall-vec0:
+    name: Recall vec0 (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Download and verify the optional wheels
+        run: |
+          python -m pip download --only-binary=:all: --require-hashes -r backend/requirements-recall-vec0.lock --dest recall-vec0-wheelhouse
+          cp backend/requirements-recall-vec0.lock recall-vec0-wheelhouse/
+      - name: Verify the offline install and native Recall tests
+        env:
+          TT_RECALL_VEC0: "1"
+        run: |
+          python -m pip install --require-hashes -r backend/requirements.lock -r backend/requirements-dev.lock
+          python -m pip install --no-index --find-links recall-vec0-wheelhouse --only-binary=:all: --require-hashes -r recall-vec0-wheelhouse/requirements-recall-vec0.lock
+          python -c "import apsw, sqlite_vec; conn = apsw.Connection(':memory:'); conn.enable_load_extension(True); sqlite_vec.load(conn); print(conn.execute('SELECT vec_version()').fetchone())"
+          python -m pytest -q -p no:cacheprovider \
+            backend/test_recall_vec0.py \
+            backend/test_recall_routes_v2.py::test_hybrid_end_to_end_through_routes \
+            backend/test_recall_routes_v3.py::test_search_types_returns_document_hits \
+            backend/test_recall_routes_v3.py::test_ask_reads_a_document_and_cites_it \
+            backend/test_recall_routes_v3.py::test_recall_acceleration_can_be_enabled_and_removed_without_reembedding \
+            backend/test_recall_routes_v3.py::test_recall_acceleration_rejects_enable_when_native_is_unavailable
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recall-vec0-${{ runner.os }}-${{ runner.arch }}-python${{ matrix.python }}
+          path: recall-vec0-wheelhouse/
+          if-no-files-found: error
+
   frontend:
     name: frontend (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

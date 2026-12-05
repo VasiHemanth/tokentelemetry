@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import json
+import logging
 import math
 import os
 import random
@@ -29,6 +30,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import recall
 from recall_embed import BadVectorError, ImageDecodeError, EmbedError as ProviderEmbedError
+from recall_vec0 import Vec0Search, Vec0Unavailable
 from tt_paths import data_dir
 
 try:  # optional speed-up only
@@ -72,7 +74,7 @@ PROVIDERS = ("ollama", "api")
 API_FORMATS = ("openai", "gemini", "voyage")
 DEFAULT_API = {"format": "openai", "endpoint": "https://api.openai.com/v1/embeddings",
                "model": "text-embedding-3-small"}
-_TOP_KEYS = ("enabled", "provider", "ollama", "api", "dims", "images", "default_mode")
+_TOP_KEYS = ("enabled", "provider", "ollama", "api", "dims", "images", "default_mode", "accelerate")
 # v2 flat keys. Still accepted on input and still present on output (aliases of
 # ollama.model and ollama.url) so v2 callers keep working.
 _FLAT_ALIASES = {"model": "model", "ollama_url": "url"}
@@ -136,6 +138,9 @@ def validate_settings(sem: Dict[str, Any]) -> Dict[str, Any]:
     enabled = sem.get("enabled", False)
     if not isinstance(enabled, bool):
         raise ValueError("enabled must be true or false")
+    accelerate = sem.get("accelerate", False)
+    if not isinstance(accelerate, bool):
+        raise ValueError("accelerate must be true or false")
     provider = sem.get("provider", "ollama")
     if provider not in PROVIDERS:
         raise ValueError("provider must be ollama or api")
@@ -169,7 +174,7 @@ def validate_settings(sem: Dict[str, Any]) -> Dict[str, Any]:
     if mode not in MODES:
         raise ValueError("default_mode must be keyword, semantic or hybrid")
     return {"enabled": enabled, "provider": provider, "ollama": {"url": url, "model": model},
-            "api": api, "dims": dims, "images": images, "default_mode": mode,
+            "api": api, "dims": dims, "images": images, "default_mode": mode, "accelerate": accelerate,
             "model": model, "ollama_url": url}
 
 
@@ -375,11 +380,63 @@ class OllamaEmbedder:
 # ---------------------------------------------------------------- store
 
 class VectorStore:
-    def __init__(self, path: Optional[Path] = None):
+    def __init__(self, path: Optional[Path] = None, *, vec0: Optional[bool] = None,
+                 acceleration_enabled: bool = False):
         self.path = Path(path) if path else index_path()
+        override = os.environ.get("TT_RECALL_VEC0")
+        self.acceleration_override = override in ("0", "1") and vec0 is None
+        self._vec0_enabled = (override == "1" if self.acceleration_override else acceleration_enabled
+                              if vec0 is None else vec0)
+        self._vec0 = Vec0Search(self.path)
+        self._vec0_lock = threading.Lock()
+        self._vec0_warning = None
+        self.last_search_engine = "sqlite"
         self.last_peak_heap = 0
         self.last_max_batch = 0
         self._init()
+
+    def set_acceleration(self, enabled: bool) -> None:
+        with self._vec0_lock:
+            if not self.acceleration_override and self._vec0_enabled != enabled:
+                self._vec0_enabled = enabled
+                self._vec0_warning = None
+                self.last_search_engine = "sqlite"
+
+    def acceleration_status(self) -> Dict[str, Any]:
+        with self._vec0_lock:
+            available = self._vec0.available()
+            conn = self._conn()
+            try:
+                known = conn.execute("SELECT 1 FROM sqlite_master WHERE name='recall_vec0_projects'").fetchone()
+                cached = conn.execute("SELECT COUNT(*) FROM recall_vec0_projects").fetchone()[0] if known else 0
+            finally:
+                conn.close()
+            fallback = bool(self._vec0_warning or not available) and self._vec0_enabled
+            return {"enabled": self._vec0_enabled, "available": available,
+                    "overridden": self.acceleration_override, "cached_projects": cached,
+                    "engine": "native" if self._vec0_enabled and not fallback else "portable",
+                    "fallback": fallback}
+
+    def clear_acceleration(self) -> bool:
+        with self._vec0_lock:
+            if self._vec0_enabled:
+                raise ValueError("Turn off Recall acceleration before removing its index.")
+            return self._vec0.clear()
+
+    def _search_accelerated(self, project_key, lock_id, query_vec, dim, k, allowed, types):
+        with self._vec0_lock:
+            if not self._vec0_enabled:
+                return None
+            try:
+                hits = self._vec0.search(project_key, lock_id, query_vec, dim, k, allowed, types)
+            except Vec0Unavailable as exc:
+                if str(exc) != self._vec0_warning:
+                    self._vec0_warning = str(exc)
+                    logging.getLogger(__name__).warning("Recall is using SQLite search: %s", exc)
+                return None
+            self._vec0_warning = None
+            self.last_search_engine = "vec0" if allowed is None else "sqlite-vec"
+            return hits
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.path), timeout=30)
@@ -688,6 +745,16 @@ class VectorStore:
         finally:
             conn.close()
 
+    def _discard_deleted_vec0(self, conn: sqlite3.Connection, project_key: str) -> None:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='recall_vec0_projects'").fetchone():
+            return
+        if not conn.execute("SELECT 1 FROM recall_vec0_projects WHERE project_key=?", (project_key,)).fetchone():
+            return
+        try:
+            self._vec0.discard_deleted(project_key)
+        except Vec0Unavailable as exc:
+            logging.getLogger(__name__).warning("Recall vec0 cleanup deferred: %s", exc)
+
     def remove_documents(self, project_key: str, doc_ids: Iterable[str]) -> int:
         """Counted deletion: drop the documents, then every vector nothing
         references any more. Vectors other documents (or projects) use stay."""
@@ -701,6 +768,7 @@ class VectorStore:
                     conn.execute("DELETE FROM doc_chunks WHERE project_key=? AND doc_id=?", (project_key, d))
                     conn.execute("DELETE FROM documents WHERE project_key=? AND doc_id=?", (project_key, d))
                 self._gc(conn, list(dict.fromkeys(pairs)))
+            self._discard_deleted_vec0(conn, project_key)
         finally:
             conn.close()
         return len(ids)
@@ -716,6 +784,7 @@ class VectorStore:
                 conn.execute("DELETE FROM documents WHERE project_key=?", (project_key,))
                 conn.execute("DELETE FROM locks WHERE project_key=?", (project_key,))
                 self._gc(conn, pairs)
+            self._discard_deleted_vec0(conn, project_key)
         finally:
             conn.close()
 
@@ -733,6 +802,7 @@ class VectorStore:
                 conn.execute("INSERT OR REPLACE INTO locks VALUES (?,?,?,?)",
                              (project_key, json.dumps(lock), state, _now()))
                 self._gc(conn, pairs)
+            self._discard_deleted_vec0(conn, project_key)
         finally:
             conn.close()
 
@@ -748,7 +818,8 @@ class VectorStore:
                        types: Optional[Iterable[str]] = None, doc_ids: Optional[Set[str]] = None,
                        k: int = TOP_K) -> List[Tuple[str, int, float]]:
         """Best ``k`` ``(doc_id, chunk idx, cosine)`` among the project's chunks
-        under one lock. Streams in batches of SCAN_BATCH with a k-sized heap."""
+        under one lock. The portable search streams batches with a k-sized heap."""
+        self.last_search_engine = "sqlite"
         self.last_peak_heap = 0
         self.last_max_batch = 0
         if len(query_vec) != dim or k <= 0:
@@ -759,6 +830,11 @@ class VectorStore:
                    if (want is None or r["type"] in want) and (doc_ids is None or d in doc_ids)}
         if not allowed:
             return []
+        hits = self._search_accelerated(
+            project_key, lock_id, query_vec, dim, k, allowed if doc_ids is not None else None, want
+        )
+        if hits is not None:
+            return hits
         q = [float(x) for x in query_vec]
         qa = _np.asarray(q, dtype=_np.float32) if _np is not None else None
         heap: List[Tuple[float, int, str, int]] = []

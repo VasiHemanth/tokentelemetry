@@ -240,6 +240,29 @@ export interface RecallIndexStatus {
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
+export interface RecallAcceleration {
+  available: boolean;
+  enabled: boolean;
+  overridden: boolean;
+  engine: "portable" | "native";
+  fallback: boolean;
+  cached_projects: number;
+  default_mode: RecallMode;
+  compacted?: boolean;
+}
+
+export async function recallAcceleration(
+  method: "GET" | "PUT" | "DELETE",
+  patch?: Partial<Pick<RecallAcceleration, "enabled" | "default_mode">>,
+  signal?: AbortSignal,
+): Promise<RecallAcceleration> {
+  const res = await apiFetch("/recall/acceleration", {
+    method, signal, ...(patch && { headers: JSON_HEADERS, body: JSON.stringify(patch) }),
+  });
+  if (!res.ok) throw new Error(await errorDetail(res));
+  return res.json() as Promise<RecallAcceleration>;
+}
+
 export function fetchRecallSettings(signal?: AbortSignal): Promise<RecallSettings> {
   return api<RecallSettings>("/recall/settings", { signal });
 }

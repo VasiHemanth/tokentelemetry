@@ -833,3 +833,47 @@ def test_index_stats_split_unreadable_sessions(world):
                            {"h%s%d" % (sid, i): [0.1, 0.2, 0.3, 0.4] for i in range(n)})
     out = main._recall_index_stats(store, sem)
     assert out["sessions"] == 1 and out["sessions_unreadable"] == 1 and out["documents"] == 2
+
+
+def test_recall_acceleration_can_be_enabled_and_removed_without_reembedding(world, monkeypatch):
+    pytest.importorskip("apsw")
+    pytest.importorskip("sqlite_vec")
+    monkeypatch.delenv("TT_RECALL_VEC0", raising=False)
+    initial = main.recall_get_acceleration()
+    assert initial["available"] is True
+    assert initial["enabled"] is False
+    assert initial["engine"] == "portable"
+
+    store = main._recall_get_store()
+    store.put_document("fixture", {"doc_id": "doc", "type": "session"}, "model", 2,
+                       "body", [0], ["chunk"], {"chunk": [1, 0]})
+    enabled = main.recall_put_acceleration({"enabled": True, "default_mode": "semantic"})
+    assert enabled["enabled"] is True
+    assert enabled["default_mode"] == "semantic"
+    assert ri.load_settings()["semantic"]["accelerate"] is True
+    assert store.search_project("fixture", "model", [1, 0], 2) == [("doc", 0, 1.0)]
+    assert main.recall_get_acceleration()["cached_projects"] == 1
+
+    with pytest.raises(HTTPException) as exc:
+        main.recall_delete_acceleration()
+    assert exc.value.status_code == 409
+
+    disabled = main.recall_put_acceleration({"enabled": False})
+    assert disabled["engine"] == "portable"
+    removed = main.recall_delete_acceleration()
+    assert removed["cached_projects"] == 0
+    assert removed["compacted"] is True
+    assert store.search_project("fixture", "model", [1, 0], 2) == [("doc", 0, 1.0)]
+
+
+def test_recall_acceleration_rejects_enable_when_native_is_unavailable(world, monkeypatch):
+    monkeypatch.delenv("TT_RECALL_VEC0", raising=False)
+    monkeypatch.setattr(ri.Vec0Search, "available", lambda self: False)
+    current = main.recall_get_acceleration()
+    assert current["available"] is False
+    assert current["engine"] == "portable"
+    with pytest.raises(HTTPException) as exc:
+        main.recall_put_acceleration({"enabled": True})
+    assert exc.value.status_code == 409
+    assert ri.load_settings()["semantic"]["accelerate"] is False
+    assert main.recall_put_acceleration({"default_mode": "keyword"})["default_mode"] == "keyword"

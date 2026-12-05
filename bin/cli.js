@@ -9,7 +9,7 @@
  *   - shuts both down cleanly on Ctrl+C
  *
  * The first argument is a verb when it matches one of: dashboard, menubar,
- * desktop, status, stop, mcp. Anything else falls through to flag parsing, so
+ * desktop, status, stop, mcp, recall-vec0-install. Anything else falls through to flag parsing, so
  * `tokentelemetry --port 4000` behaves exactly as it always has. The bare
  * command (no verb) starts the dashboard.
  *
@@ -51,7 +51,7 @@ class UsageError extends Error {}
 // The first CLI argument is a verb only when it matches one of these; anything
 // else (including the empty case) means "dashboard", so `--port 4000` and a
 // stray argument can never silently change what the command does.
-const VERBS = ['dashboard', 'menubar', 'desktop', 'status', 'stop', 'mcp'];
+const VERBS = ['dashboard', 'menubar', 'desktop', 'status', 'stop', 'mcp', 'recall-vec0-install'];
 
 function parseInvocation(argv) {
   if (argv.length > 0 && VERBS.includes(argv[0])) {
@@ -153,6 +153,8 @@ function printHelp() {
     '  status                     Dashboard status (not available yet).',
     '  stop                       Stop the dashboard (not available yet).',
     '  mcp [--api-port <N>]       MCP server on stdio: search past sessions from any agent.',
+    '  recall-vec0-install       Install optional native Recall search into the backend environment.',
+    '    [--wheelhouse <DIR>]     Install offline from a local directory containing the wheels.',
     '',
     'Options:',
     '  -p, --port <N>            Frontend (Next.js) port. Default 13000.',
@@ -951,9 +953,37 @@ function cmdStop() {
   return 1;
 }
 
+function cmdRecallVec0Install(args) {
+  const usage = 'Usage: tokentelemetry recall-vec0-install [--wheelhouse <DIR>]';
+  if (args.length === 1 && ['--help', '-h'].includes(args[0])) {
+    console.log(usage);
+    return 0;
+  }
+  let wheelhouse;
+  if (args.length === 2 && args[0] === '--wheelhouse' && args[1]) {
+    wheelhouse = path.resolve(args[1]);
+    if (!fs.statSync(wheelhouse, { throwIfNoEntry: false })?.isDirectory()) {
+      die('the wheelhouse must be a local directory.');
+    }
+  } else if (args.length) {
+    die(usage);
+  }
+  if (!fs.existsSync(venvPython)) {
+    die('start TokenTelemetry once to create the backend Python environment.');
+  }
+  ensureVenvPip();
+  const options = ['-m', 'pip', 'install', '--disable-pip-version-check', '--only-binary=:all:', '--require-hashes'];
+  if (wheelhouse) options.push('--no-index', '--find-links', wheelhouse);
+  options.push('-r', path.join(backendDir, 'requirements-recall-vec0.lock'));
+  const { status } = spawnSync(venvPython, options, { stdio: 'inherit' });
+  if (status === 0) console.log('Enable Accelerate search in Recall or Settings after installation.');
+  return status ?? 1;
+}
+
 // --- Dispatch + entrypoint ---------------------------------------------------
 async function main(argv = process.argv.slice(2)) {
   const { verb, args } = parseInvocation(argv);
+  if (verb === 'recall-vec0-install') return cmdRecallVec0Install(args);
   let parsed;
   try {
     parsed = parseArgs(args);

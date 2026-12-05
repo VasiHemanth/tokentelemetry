@@ -9,6 +9,7 @@ import {
   PageHeader, Card, Button, EmptyState, Skeleton, AgentBadge,
 } from "@/components/ui";
 import { AskPanel } from "@/components/recall/AskPanel";
+import { SearchPreferences } from "@/components/recall/SearchPreferences";
 import { SemanticControl, useRecallSemantic, type RecallSemantic } from "@/components/recall/SemanticControl";
 import { ProjectKnowledge } from "@/components/recall/ProjectKnowledge";
 import { resolveRecallProject } from "@/lib/recallPure";
@@ -28,7 +29,7 @@ const ALL = "";
 // Search modes in the words people use; the API values stay keyword/hybrid/semantic.
 const MATCH_LABELS: Record<"keyword" | "hybrid" | "semantic", { label: string; hint: string }> = {
   keyword: { label: "Exact words", hint: "Find the words you typed. Best for file names, errors and identifiers." },
-  hybrid: { label: "Words + meaning", hint: "Exact words and related meaning combined. The default." },
+  hybrid: { label: "Words + meaning", hint: "Exact words and related meaning combined." },
   semantic: { label: "Meaning", hint: "Find related ideas even when the wording differs." },
 };
 
@@ -133,6 +134,9 @@ export default function RecallPage() {
   const retrievalSettings = (
     <div ref={knowledgeRef} tabIndex={-1} className="space-y-3 outline-none">
       <SemanticControl sem={sem} project={effectiveProject} projectName={selected?.name ?? null} showBuild={!selected} />
+      <SearchPreferences onDefaultModeChange={(default_mode) => sem.setSettings((settings) =>
+        settings ? { ...settings, semantic: { ...settings.semantic, default_mode } } : settings
+      )} />
       {selected && <ProjectKnowledge key={selected.key} project={selected.key} projectName={selected.name} sem={sem} />}
     </div>
   );
