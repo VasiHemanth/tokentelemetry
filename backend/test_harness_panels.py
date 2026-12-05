@@ -738,6 +738,24 @@ def test_cache_returns_same_object(monkeypatch):
     harness_panels.invalidate()
 
 
+def test_invalidation_during_build_prevents_caching_old_panel(monkeypatch):
+    panels = iter([{"sections": ["old"]}, {"sections": ["new"]}])
+
+    def build(**_kw):
+        panel = next(panels)
+        if panel["sections"] == ["old"]:
+            harness_panels.invalidate()
+        return panel
+
+    monkeypatch.setitem(harness_panels.BUILDERS, "codex", build)
+    harness_panels.invalidate()
+    try:
+        assert harness_panels.build_panel("codex") == {"sections": ["old"]}
+        assert harness_panels.build_panel("codex") == {"sections": ["new"]}
+    finally:
+        harness_panels.invalidate()
+
+
 def test_disk_and_nodisk_are_cached_separately(monkeypatch):
     """A disk-less document must never be served to a page that renders disk."""
     def stub(*, with_disk=True):
