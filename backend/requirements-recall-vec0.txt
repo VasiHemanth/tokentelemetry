@@ -1,0 +1,5 @@
+# Optional native Recall search. Install only from platform-compatible wheels.
+# Regenerate from the repository root with:
+# uv pip compile --universal --generate-hashes --python-version 3.11 backend/requirements-recall-vec0.txt -o backend/requirements-recall-vec0.lock
+apsw==3.54.1.0
+sqlite-vec==0.1.9

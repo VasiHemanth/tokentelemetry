@@ -33,6 +33,47 @@ Select a project and click **Index this project**. The knowledge map fills in as
 
 Only projects you index are embedded, and only sessions, images, skills, commands, agent definitions, plans, Markdown files and MCP config. Source code is never indexed.
 
+## Search engines
+
+Recall has two engines for the **meaning** part of search. An embedding is a list of numbers that represents a piece of text or an image. Both engines compare the same saved embeddings against the query using cosine similarity. The engine setting applies to **Meaning**, the semantic part of **Words + meaning**, and semantic retrieval in **Ask**. **Exact words** continues to use keyword search.
+
+| Engine | How it works | When to use it |
+| --- | --- | --- |
+| **Portable SQLite** | Reads the saved embeddings from ordinary SQLite tables and ranks them in Python. It uses NumPy for batch scoring when available and plain Python otherwise. | The default. Use it on systems where installing SQLite extensions is restricted, or to save disk space. |
+| **Native SQLite** | Loads the optional `sqlite-vec` extension through APSW, a Python SQLite driver. Project-wide searches can use a `vec0` virtual table for exact nearest-neighbor search. When a search is scoped to specific documents, the extension scores those documents directly from their saved embeddings. | Use it to speed up semantic searches on larger indexed projects. |
+
+Both engines rank results on the machine running TokenTelemetry. Changing engines uses the original embeddings and does not call your embedding provider again to build the acceleration index. Search queries still use the embedding provider you configured.
+
+<Callout title="Recommended for larger indexes">
+  If your system supports the extension and you have disk space for the acceleration index, turn on **Accelerate search**. Keep Portable SQLite for small projects, systems that restrict extensions, or when storage matters more than search speed.
+</Callout>
+
+### Benchmark
+
+On an Apple Silicon Mac, we compared plain Python against Native SQLite using a local Recall database with **179,859 indexed chunks** and an already computed query embedding. The table reports the median of four runs per engine after the acceleration index was built. The timings cover ranking only. App response time also includes generating the query embedding and, for Ask, writing the answer.
+
+| Search scope | Portable SQLite (plain Python) | Native SQLite |
+| --- | ---: | ---: |
+| Whole project | 4,412 ms | **175 ms** using `vec0` |
+| 60 selected sessions | 1,805 ms | **130 ms** using `sqlite-vec` directly |
+
+The measured query returned the same top 200 matches with both engines in each scope. Building the `vec0` index and running the first whole-project query took about **9 seconds** in this run. Keeping the acceleration index alongside the original embeddings added **201 MiB**. Results vary with hardware, query scope, and index size. The portable engine can also use NumPy, which was unavailable for this comparison.
+
+### Enable or remove acceleration
+
+1. Install the optional packages into the TokenTelemetry backend environment with Python 3.11 or newer.
+
+   ```sh
+   tokentelemetry recall-vec0-install
+   ```
+
+   For an offline install, pass `--wheelhouse /path/to/wheels` with wheels that match your operating system, CPU architecture, and Python version. The installer verifies the wheels against TokenTelemetry's dependency lockfile.
+
+2. Open **Search preferences** on the Recall page or in **Settings → Recall** and turn on **Accelerate search**. The first project-wide semantic search builds the acceleration index from saved embeddings. It can take longer than later searches and uses extra space in the same SQLite database.
+3. Turn acceleration off to switch to Portable SQLite. To free the extra space, select **Remove acceleration index**. This keeps your original embeddings.
+
+**Portable fallback** means Recall tried to use native acceleration and used the portable engine instead. Searches continue even if the extension is unavailable or cannot handle a query.
+
 ## Where your data goes
 
 With local Ollama, embedding stays on the machine running TokenTelemetry. A hosted embedding or summarizer provider receives the text it needs, after secrets are removed. Hosted image embedding is off by default; turning it on sends the original images to the provider.

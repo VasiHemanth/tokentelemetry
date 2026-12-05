@@ -12349,6 +12349,7 @@ import recall_sources as _recall_sources
 _recall_store: Optional[Any] = None
 _recall_job: Optional[Any] = None  # the latest IndexRun (running or finished)
 _recall_lock = _recall_threading.RLock()
+_recall_settings_lock = _recall_threading.Lock()
 _recall_guards: Dict[Any, Any] = {}
 _recall_disc_cache: Dict[Any, Any] = {}
 _RECALL_DISC_TTL = 20.0
@@ -12360,7 +12361,10 @@ def _recall_get_store():
     global _recall_store
     with _recall_lock:
         if _recall_store is None:
-            _recall_store = _recall_index.VectorStore(_recall_index.index_path())
+            sem = _recall_index.load_settings()["semantic"]
+            _recall_store = _recall_index.VectorStore(
+                _recall_index.index_path(), acceleration_enabled=sem["accelerate"]
+            )
         return _recall_store
 
 
@@ -12861,15 +12865,68 @@ async def recall_put_settings(body: dict = Body(...)):
         raise HTTPException(status_code=400, detail="api_key must be text")
     if key is not None and any(not 33 <= ord(ch) <= 126 for ch in key.strip()):
         raise HTTPException(status_code=400, detail="api_key contains invalid characters")
-    try:
-        _recall_index.update_settings(patch)
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    if key is not None:
-        _recall_embed.save_api_key(_recall_data_dir(), key.strip())
-    with _recall_lock:
-        _recall_guards.clear()
-    return await _recall_asyncio.to_thread(_recall_settings_view)
+    def save():
+        with _recall_settings_lock:
+            try:
+                settings = _recall_index.update_settings(patch)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if "accelerate" in patch.get("semantic", {}):
+                _recall_get_store().set_acceleration(settings["semantic"]["accelerate"])
+            if key is not None:
+                _recall_embed.save_api_key(_recall_data_dir(), key.strip())
+        with _recall_lock:
+            _recall_guards.clear()
+        return _recall_settings_view()
+
+    return await _recall_asyncio.to_thread(save)
+
+
+def _recall_acceleration_view(store) -> Dict[str, Any]:
+    return {**store.acceleration_status(),
+            "default_mode": _recall_index.load_settings()["semantic"]["default_mode"]}
+
+
+@app.get("/recall/acceleration")
+def recall_get_acceleration():
+    return _recall_acceleration_view(_recall_get_store())
+
+
+@app.put("/recall/acceleration")
+def recall_put_acceleration(body: dict = Body(...)):
+    if not body or body.keys() - {"enabled", "default_mode"}:
+        raise HTTPException(status_code=400, detail="Choose enabled or default_mode.")
+    patch = {}
+    if "default_mode" in body:
+        patch["default_mode"] = body["default_mode"]
+    with _recall_settings_lock:
+        store = _recall_get_store()
+        if "enabled" in body:
+            enabled = body["enabled"]
+            if not isinstance(enabled, bool):
+                raise HTTPException(status_code=400, detail="enabled must be true or false.")
+            if store.acceleration_override:
+                raise HTTPException(status_code=409, detail="The server launch configuration controls acceleration.")
+            if enabled and not store.acceleration_status()["available"]:
+                raise HTTPException(status_code=409, detail="Install native SQLite search on the server first.")
+            patch["accelerate"] = enabled
+        try:
+            sem = _recall_index.update_settings({"semantic": patch})["semantic"]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store.set_acceleration(sem["accelerate"])
+        return _recall_acceleration_view(store)
+
+
+@app.delete("/recall/acceleration")
+def recall_delete_acceleration():
+    with _recall_settings_lock:
+        store = _recall_get_store()
+        try:
+            compacted = store.clear_acceleration()
+        except (ValueError, _recall_index.Vec0Unavailable) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {**_recall_acceleration_view(store), "compacted": compacted}
 
 
 # ---------------------------------------------------------------- delta and capability

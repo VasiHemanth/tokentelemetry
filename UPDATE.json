@@ -1,6 +1,17 @@
 {
   "releases": [
     {
+      "tag": "2026-12-06",
+      "title": "Faster searches in Recall",
+      "highlights": [
+        {
+          "title": "Accelerate search in large Recall indexes",
+          "description": "Turn on optional local acceleration from Recall or Settings. It reuses your saved embeddings and falls back to the standard search if the extension is unavailable.",
+          "href": "/recall"
+        }
+      ]
+    },
+    {
       "tag": "2026-11-22",
       "title": "Project knowledge index for Recall",
       "highlights": [

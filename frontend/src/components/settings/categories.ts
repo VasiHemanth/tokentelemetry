@@ -63,6 +63,17 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
     ],
   },
   {
+    id: "recall",
+    label: "Recall",
+    items: [
+      {
+        id: "recall-search",
+        label: "Search preferences",
+        description: "Default match mode, native SQLite acceleration, and index storage.",
+      },
+    ],
+  },
+  {
     id: "billing",
     label: "Billing & cost",
     items: [

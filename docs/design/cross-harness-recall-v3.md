@@ -350,3 +350,31 @@ A separate smoke test embedded two text queries and two generated color
 squares. All four vectors were unit length at 256 dimensions. Each query
 scored its matching square above the other, and the real provider also
 indexed, retrieved, and rendered an inline image in a browser fixture.
+
+## Optional native vector search
+
+Recall can use the `vec0` SQLite extension to rank existing embeddings locally. Install it into an existing TokenTelemetry backend environment with Python 3.11 or newer, then turn on **Accelerate search** in Recall or **Settings → Recall**.
+
+```sh
+tokentelemetry recall-vec0-install
+```
+
+From a source checkout, use `node bin/cli.js` in place of `tokentelemetry`. The server normally uses the saved setting. Operators can override it explicitly at launch with `TT_RECALL_VEC0=0` or `TT_RECALL_VEC0=1`.
+
+For offline installation, extract the matching GitHub Actions `recall-vec0` artifact and pass its directory to the installer. Match the operating system, CPU architecture, and Python minor version. The Tests workflow builds these artifacts for the hosted Linux, Windows, and macOS runners on Python 3.11 and 3.12.
+
+```sh
+tokentelemetry recall-vec0-install --wheelhouse /path/to/extracted-artifact
+```
+
+To make a wheelhouse for another supported target, run the following on a connected machine with matching Python and platform.
+
+```sh
+python -m pip download --only-binary=:all: --require-hashes -r backend/requirements-recall-vec0.lock --dest wheelhouse
+```
+
+The installer verifies both pinned wheels against the optional lockfile. With `--wheelhouse`, it uses local files only. Standard startup does not install the extension. Acceleration defaults to off. Portable SQLite search uses NumPy when available, or Python otherwise. If the extension cannot be loaded or queried, Recall automatically uses that portable search.
+
+The first project-wide native search, including searches filtered by document type, copies the project’s existing embeddings into a derived table in the same SQLite database. When a request names specific documents, Recall uses the extension to score just those chunks directly from the BLOBs. No embedding provider is called to build the derived table. The pilot keeps the existing embedding BLOBs for fallback, so expect additional disk usage. Recall synchronizes changed documents before the next native search. Deleting a document also removes its cached vector when the extension is available. If cleanup is deferred, the authoritative rows are still deleted and the cached rows are excluded from subsequent searches.
+
+Turning acceleration off switches ranking to the portable engine and leaves the derived cache available for reuse. The **Remove acceleration index** action drops the derived tables and attempts to compact the database. Original embeddings are preserved. If another connection prevents compaction, SQLite can reuse the freed pages.
