@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { Settings2, Sparkles, Check, Loader2, RefreshCw, CreditCard, Bot, Database, Shield, Plug, Keyboard } from "lucide-react";
+import { Settings2, Sparkles, Check, Loader2, RefreshCw, CreditCard, Bot, Database, Shield, Plug, Keyboard, History } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { PageHeader, Section, Card, CardHeader, CardTitle, Button, Badge, Skeleton } from "@/components/ui";
 import { BackendPicker } from "@/components/summarizer/BackendPicker";
+import { SearchPreferences } from "@/components/recall/SearchPreferences";
 import { BillingSettings } from "@/components/settings/BillingSettings";
 import { AgentFeatureFlags } from "@/components/settings/AgentFeatureFlags";
 import { RetentionSettings } from "@/components/settings/RetentionSettings";
@@ -29,6 +30,7 @@ const MODEL_BACKENDS = new Set(["ollama", "codex", "openai_compat"]);
 const CATEGORY_ICONS: Record<string, typeof Settings2> = {
   general: Settings2,
   agents: Bot,
+  recall: History,
   billing: CreditCard,
   data: Database,
   privacy: Shield,
@@ -321,6 +323,8 @@ export default function SettingsPage() {
             </Section>
           </>
         ))}
+
+        {cat("recall", <SearchPreferences />)}
 
         {cat("billing", (
           <Section
