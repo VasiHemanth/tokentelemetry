@@ -54,6 +54,10 @@ class EmbedError(Exception):
         return {"message": self.message, "fix": self.fix}
 
 
+class OllamaVersionError(EmbedError):
+    """The configured model needs a newer Ollama version."""
+
+
 class ImageDecodeError(EmbedError):
     """The provider rejected one document's image bytes."""
 
@@ -495,13 +499,13 @@ def _ollama_error(e: _HttpError, url: str, model: str) -> EmbedError:
                       "Check the model name in recall settings.")
 
 
-def _too_old(url: str, model: str) -> EmbedError:
+def _too_old(url: str, model: str) -> OllamaVersionError:
     try:
         v = version(url)
     except EmbedError:
         v = ""
-    return EmbedError("Ollama %s is too old for %s" % (v or "(unknown version)", model),
-                      "Update Ollama to the latest version from ollama.com, then try again.")
+    return OllamaVersionError("Ollama %s is too old for %s" % (v or "(unknown version)", model),
+                              "Update Ollama to the latest version from ollama.com, then try again.")
 
 
 def version(url: str) -> str:
