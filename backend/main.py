@@ -13206,11 +13206,19 @@ async def recall_setup_pull(request: Request, body: Optional[dict] = Body(defaul
 
     try:
         gen, first = await _recall_asyncio.to_thread(open_pull)
-    except _RECALL_EMBED_ERRORS as e:
-        text = _recall_err_text(e)
-        status = 412 if "too old" in text.lower() else 502
-        return JSONResponse(status_code=status, content={"detail": text, **_recall_err_event(e)})
-    return _recall_pump(request, gen, first=first)
+    except _recall_embed.OllamaVersionError:
+        status = 412
+        message = "Ollama is too old for the configured model."
+        fix = "Update Ollama to the latest version, then try again."
+    except _RECALL_EMBED_ERRORS:
+        status = 502
+        message = "Ollama could not start downloading the model."
+        fix = "Check that Ollama is running and can reach the model registry."
+    else:
+        return _recall_pump(request, gen, first=first)
+    return JSONResponse(status_code=status, content={
+        "detail": message, "type": "error", "message": message, "fix": fix,
+    })
 
 
 # ---------------------------------------------------------------- index run

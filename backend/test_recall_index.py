@@ -554,7 +554,7 @@ def sess3(agent, sid, day, project="/r/app", tokens=1, messages=None):
 def file_doc(name, text, dtype="skill", agent="claude", scope="project"):
     return {"doc_id": f"{dtype}:{agent}:{scope}:{name}", "type": dtype, "agent": agent, "scope": scope,
             "title": name, "source": {"kind": "text", "text": text}, "mtime": 1.0, "size": len(text),
-            "cheap_fp": hashlib.md5(text.encode()).hexdigest()}
+            "cheap_fp": hashlib.sha256(text.encode()).hexdigest()}
 
 
 def image_doc(name, data):
@@ -568,9 +568,9 @@ def make_run(store, emb, table=None, images=None, **kw):
                        image_reader=lambda d: (images or {}).get(d["title"]), **kw)
 
 
-def do_run(run, project, docs, full=False):
+def do_run(run, project, docs, full=False, *, timeout=20):
     run.start(project, docs, full=full)
-    run.wait(20)
+    run.wait(timeout)
     return run.status()
 
 
@@ -720,7 +720,7 @@ def test_delta_under_two_seconds_for_300_sessions(store):
     sessions = [sess3("claude", f"s{i}", 1 + i % 28, tokens=i + 1, messages=i + 1) for i in range(300)]
     table = {("claude", f"s{i}"): [chunk(0, f"text {i}")] for i in range(300)}
     docs = sdocs(sessions)
-    st = do_run(make_run(store, emb, table), PROJ, docs)
+    st = do_run(make_run(store, emb, table), PROJ, docs, timeout=120)
     assert st["state"] == "done" and st["documents_done"] == 300
     fps = {(s["agent"], s["id"]): ri.session_cheap_fp(s) for s in sessions}
     t0 = time.perf_counter()
@@ -893,29 +893,37 @@ def test_event_order_replay_and_shapes(store):
 
 def test_stream_follows_a_live_run(store):
     gate = threading.Event()
+    started = threading.Event()
     emb = FakeEmbedder3()
     orig = emb.embed_texts
 
     def slow(texts, kind, titles=None):
         if kind == "document" and texts != [ri.PROBE_TEXT]:
-            gate.wait(5)
+            gate.wait(30)
         return orig(texts, kind, titles)
+
     emb.embed_texts = slow
     run = make_run(store, emb)
     run.start(PROJ, [file_doc("a", "text a")])
     got = []
 
     def reader():
-        got.extend(run.stream(since=0, poll=0.05))
-    t = threading.Thread(target=reader)
-    t.start()
-    time.sleep(0.2)
-    assert any(e["type"] == "start" for e in got)
-    with pytest.raises(ri.JobBusy):
-        run.start(PROJ, [file_doc("a", "text a")])
-    gate.set()
-    t.join(10)
-    assert got[-1]["type"] == "done" and not t.is_alive()
+        for event in run.stream(since=0, poll=0.05):
+            got.append(event)
+            if event["type"] == "start":
+                started.set()
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    try:
+        assert started.wait(15), "the reader never received the start event"
+        with pytest.raises(ri.JobBusy):
+            run.start(PROJ, [file_doc("a", "text a")])
+    finally:
+        gate.set()
+        thread.join(30)
+    assert not thread.is_alive()
+    assert got[-1]["type"] == "done"
 
 
 class _Tick:

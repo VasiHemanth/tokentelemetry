@@ -246,7 +246,7 @@ def test_pull_streams_progress_and_success(world, monkeypatch):
 
 def test_pull_refuses_old_ollama_with_412(world, monkeypatch):
     def fake_pull(url, model):
-        raise re_.EmbedError("Ollama 0.5.0 is too old for %s" % model, "Update Ollama to the latest version.")
+        raise re_.OllamaVersionError("Ollama 0.5.0 is too old for %s" % model)
         yield  # pragma: no cover
 
     monkeypatch.setattr(main._recall_embed, "pull", fake_pull)
@@ -254,6 +254,22 @@ def test_pull_refuses_old_ollama_with_412(world, monkeypatch):
     assert resp.status_code == 412
     body = json.loads(resp.body)
     assert "too old" in body["detail"] and "Update Ollama" in body["fix"]
+
+
+def test_pull_start_error_hides_provider_details(world, monkeypatch):
+    def fake_pull(url, model):
+        raise re_.EmbedError("Internal provider connection details", "Internal diagnostic")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(main._recall_embed, "pull", fake_pull)
+    resp = run(main.recall_setup_pull(FakeRequest(), None))
+    assert resp.status_code == 502
+    assert json.loads(resp.body) == {
+        "detail": "Ollama could not start downloading the model.",
+        "type": "error",
+        "message": "Ollama could not start downloading the model.",
+        "fix": "Check that Ollama is running and can reach the model registry.",
+    }
 
 
 def test_pull_midstream_error_becomes_error_event(world, monkeypatch):

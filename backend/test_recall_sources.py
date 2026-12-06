@@ -170,7 +170,7 @@ def test_claude_mcp_all_sources_strip_secrets(tree):
         assert s not in blob, s
     assert "MCP server github (claude, project): transport stdio, command npx -y gh-mcp --port 8080" in mcp["github"]["text"]
     assert "url https://api.example.com" in mcp["remote"]["text"] and "key=" not in mcp["remote"]["text"]
-    assert "host.example.com:8443" in mcp["withinfo"]["text"]
+    assert mcp["withinfo"]["text"].partition(", url ")[2].partition(", ")[0] == "https://host.example.com:8443"
     assert "--name=ok" in mcp["dockerish"]["text"]
     assert "idlesrv" not in blob and "nope" not in blob
     # a .mcp.json shared by several agents yields one document per server
@@ -228,7 +228,8 @@ def test_codex_toml_mcp_skills_and_images(tree):
     res2 = run(tree, sessions + [{"id": "s3", "mcp_tools": ["mcp__web__q"]}], images=False)
     assert not any(d["type"] == "image" for d in res2["documents"])
     web = [d for d in res2["documents"] if d["title"] == "web"][0]
-    assert KEY not in web["text"] and "https://x.example.com" in web["text"]
+    assert KEY not in web["text"]
+    assert web["text"].partition(", url ")[2].partition(", ")[0] == "https://x.example.com"
 
 
 # ------------------------------------------------------------ antigravity
@@ -252,7 +253,8 @@ def test_antigravity_brain_images_and_mcp(tree):
     assert any(d["type"] == "image" and d["title"] == "shot.png" for d in res["documents"])
     assert not any(d["title"] == "bak" for d in res["documents"])
     fs = [d for d in res["documents"] if d["type"] == "mcp" and d["title"] == "fs"][0]
-    assert KEY not in fs["text"] and "s.example.com" in fs["text"]
+    assert KEY not in fs["text"]
+    assert fs["text"].partition(", url ")[2].partition(", ")[0] == "https://s.example.com"
     assert "skill:antigravity:user:" + [i for i in ids if i.endswith("skills/agy-skill/SKILL.md") and i.startswith("skill:antigravity:user:")][0].split(":user:")[1] in ids
     assert any(i.startswith("markdown:") and i.endswith(".agents/rules/r.md") for i in ids)
     assert res["skipped"]["unlinked_artifact"] >= 1
