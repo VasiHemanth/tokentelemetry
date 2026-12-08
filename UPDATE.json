@@ -10,6 +10,11 @@
           "href": "/recall"
         },
         {
+          "title": "Watch a project being indexed",
+          "description": "While Recall indexes, you can see each item being read, embedded by the model and placed on the project map next to similar content, with time left and a per-type progress bar. An interrupted run shows how far it got and resumes from there.",
+          "href": "/recall"
+        },
+        {
           "title": "See exactly what is indexed",
           "description": "Open a project's indexed content to list its sessions, images, skills, commands, agents, files and MCP servers, with what is already searchable and what the next run will add.",
           "href": "/recall"

@@ -16,6 +16,7 @@ import { sameRecallProject } from "@/lib/recallPure";
 import { CapabilityNote } from "./CapabilityNote";
 import { staleSummary } from "./DeltaBanner";
 import { IndexContents } from "./IndexContents";
+import { IndexingTheater } from "./IndexingTheater";
 import type { IndexStatus } from "./ProjectPicker";
 import type { RecallSemantic } from "./SemanticControl";
 
@@ -96,6 +97,14 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
   const runElsewhere = run?.state === "running" && !runHere;
   const runFailed = run?.state === "error" && sameRecallProject(run.project?.key, project, project);
 
+  // The live view attaches to this project's run and stays after it ends, to show the result.
+  const [theaterRun, setTheaterRun] = useState<string | null>(null);
+  const [theaterOpen, setTheaterOpen] = useState(true);
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- follow the run the server reports
+    if (runHere && run?.run && run.run !== theaterRun) { setTheaterRun(run.run); setTheaterOpen(true); }
+  }, [runHere, run?.run, theaterRun]);
+
   // A finished run changes the delta, the contents and the picker's status.
   const wasRunning = useRef(false);
   useEffect(() => {
@@ -165,10 +174,16 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
       </Link>
     );
   } else if (runHere) {
-    const done = (run?.sessions_done ?? 0) + (run?.sessions_skipped ?? 0);
+    const done = run?.sessions_done ?? 0;
     const total = run?.sessions_total ?? 0;
     icon = <Loader2 size={14} className="animate-spin text-[var(--tt-brand)] shrink-0" />;
-    line = (
+    // The live view below carries the counts; skipped (unchanged) items are not work left to do.
+    line = theaterRun ? (
+      <>
+        <span className="font-medium text-[var(--tt-fg)]">{picker ? `Updating ${projectName}'s index.` : `Indexing ${projectName}.`}</span>{" "}
+        {picker ? "Everything already indexed stays searchable while it runs." : "Items become searchable as soon as each one is embedded."}
+      </>
+    ) : (
       <>
         <span className="font-medium text-[var(--tt-fg)]">Indexing {projectName}</span>
         <span className="tabular text-[var(--tt-fg-muted)]"> · {done.toLocaleString()} of {total.toLocaleString()} items</span>
@@ -177,8 +192,26 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
   } else if (runFailed || picker?.status === "interrupted") {
     warn = true;
     icon = <AlertTriangle size={14} className="shrink-0" />;
-    line = runFailed && run?.error ? <>Indexing stopped: {run.error}</> : <>The last index run did not finish. Items indexed before it stopped are searchable.</>;
-    action = <Button size="sm" variant="primary" disabled={!canIndex} title={why} onClick={() => void start(false)}>Retry</Button>;
+    // Every item is saved as soon as it is embedded, so Resume only embeds what is left.
+    const sum = (c?: Partial<Record<string, number>>) => Object.values(c ?? {}).reduce<number>((a, n) => a + (n ?? 0), 0);
+    const remaining = delta ? sum(delta.new) + sum(delta.changed) : null;
+    const saved = picker?.documents ?? 0;
+    const pct = remaining != null && saved + remaining > 0 ? Math.floor((saved / (saved + remaining)) * 100) : null;
+    line = (
+      <>
+        <span className="font-medium">
+          {runFailed && run?.error ? `Indexing stopped: ${run.error}` : "Indexing was interrupted"}
+          {pct != null ? ` at ${pct}%` : ""}.
+        </span>{" "}
+        {remaining != null && (
+          <span className="tabular">
+            {remaining.toLocaleString()} {remaining === 1 ? "item" : "items"} left{est ? `, about ${est}` : ""}.{" "}
+          </span>
+        )}
+        The {saved.toLocaleString()} already indexed {saved === 1 ? "is" : "are"} searchable; resuming picks up from there.
+      </>
+    );
+    action = <Button size="sm" variant="primary" disabled={!canIndex} title={why} onClick={() => void start(false)}>Resume</Button>;
   } else if (deltaError && !delta) {
     line = <span className="text-[var(--tt-danger-fg)]">Could not check this project&apos;s index: {deltaError}</span>;
   } else if (!delta) {
@@ -220,7 +253,7 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
 
   const hasIndex = !!picker || delta?.state === "up_to_date" || delta?.state === "stale" || delta?.state === "model_changed";
   const pct = runHere && run && run.sessions_total > 0
-    ? Math.min(100, Math.round(((run.sessions_done + run.sessions_skipped) / run.sessions_total) * 100)) : 0;
+    ? Math.min(100, Math.round((run.sessions_done / run.sessions_total) * 100)) : 0;
 
   return (
     <section aria-label={`Meaning search for ${projectName}`}
@@ -239,9 +272,27 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
           </Button>
         )}
       </div>
-      {runHere && (
+      {runHere && !theaterRun && (
         <div className="h-1 mx-3.5 mb-2.5 rounded-full tt-tint-2 overflow-hidden" aria-hidden>
           <div className="h-full bg-[var(--tt-brand)] transition-all" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+      {theaterRun && theaterOpen && (
+        <div className="px-3.5 pb-3.5">
+          <IndexingTheater
+            project={project}
+            enabled={engineReady}
+            images={!!sset?.images}
+            runId={theaterRun}
+            model={effectiveModelName(settings)}
+            compact
+          />
+          {!runHere && (
+            <button type="button" onClick={() => setTheaterOpen(false)}
+              className="mt-2 text-[11.5px] text-[var(--tt-fg-dim)] hover:text-[var(--tt-fg)] underline-offset-2 hover:underline">
+              Hide
+            </button>
+          )}
         </div>
       )}
       {(error || capBlocked || capSlow) && (

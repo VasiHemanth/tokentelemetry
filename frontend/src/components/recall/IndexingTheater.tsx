@@ -12,23 +12,14 @@ import { DocTypeIcon, docTypeMeta } from "./docTypes";
 import { TheaterEngine, type MapPoint } from "./indexingEngine";
 
 // Live view of one index run, drawn from the real /recall/index/events stream.
-// Counters come from `progress` events and are exact; the cards and chips are
-// sampled to about 8 per second so a fast run stays readable.
+// Counters come from `progress` events and are exact. Cards are sampled to a
+// readable pace; every document still lands on the map. Events replayed when
+// you open the page mid-run are placed without animation.
 
-const CARD_MIN_GAP_MS = 125;
-const CARD_LIFE_MS = 1500;
-const SLOTS = 3;
+const CARD_GAP_MS = 280;
 const MAX_QUIET_RETRIES = 5;
-
-interface Card { key: number; type: string; agent: string; title: string; slot: number }
-
-const KEYFRAMES = `
-@keyframes tt-recall-card {
-  0% { transform: translateX(-24px); opacity: 0; }
-  20% { transform: translateX(0); opacity: 1; }
-  70% { transform: translateX(0); opacity: 1; }
-  100% { transform: translateX(14px) scale(.9); opacity: 0; }
-}`;
+/** Events closer together than this are a replayed backlog, not live work. */
+const BACKLOG_GAP_MS = 150;
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -37,29 +28,38 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-function fmt(n: number | undefined): string {
-  return (n ?? 0).toLocaleString();
+const fmt = (n: number | undefined) => (n ?? 0).toLocaleString();
+
+function duration(s: number | null): string {
+  if (s == null || !Number.isFinite(s) || s < 0) return "–";
+  if (s < 60) return `${Math.max(1, Math.round(s))} s`;
+  const m = Math.floor(s / 60), r = Math.round(s % 60);
+  if (m < 60) return r ? `${m} min ${r} s` : `${m} min`;
+  const h = Math.floor(m / 60);
+  return `${h} h ${m % 60} min`;
 }
 
-function Stat({ label, value }: { label: string; value: string }) {
+function Stat({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
-    <div className="rounded-[var(--tt-radius)] border border-[var(--tt-border)] bg-[var(--tt-sunken)] px-3 py-2 min-w-0">
+    <div className="min-w-0" title={hint}>
       <div className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[var(--tt-fg-dim)]">{label}</div>
-      <div className="tabular text-[17px] font-semibold text-[var(--tt-fg)] truncate">{value}</div>
+      <div className="tabular text-[15px] font-semibold text-[var(--tt-fg)] truncate">{value}</div>
     </div>
   );
 }
 
-export function IndexingTheater({ project, enabled, images, runId, onFinished }: {
+export function IndexingTheater({ project, enabled, images, runId, onFinished, model, compact }: {
   project: string; enabled: boolean; images: boolean;
   runId: string | null;
   onFinished?: (ok: boolean) => void;
+  /** Shown under the model in the pipeline. */
+  model?: string;
+  /** Embedded under a status line that already names the run: no heading of its own. */
+  compact?: boolean;
 }) {
-  const stageRef = useRef<HTMLCanvasElement>(null);
-  const mapRef = useRef<HTMLCanvasElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
   const engineRef = useRef<TheaterEngine | null>(null);
   const reducedRef = useRef(false);
-  const lastCardAt = useRef(0);
   const finishedCb = useRef(onFinished);
   useEffect(() => { finishedCb.current = onFinished; }, [onFinished]);
 
@@ -69,26 +69,27 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
   const [progress, setProgress] = useState<IndexProgress | null>(null);
   const [done, setDone] = useState<IndexDoneEvent | null>(null);
   const [failure, setFailure] = useState<{ message: string; fix?: string } | null>(null);
-  const [cards, setCards] = useState<Card[]>([]);
-  const [reduced, setReduced] = useState(false);
   const [tip, setTip] = useState<{ left: number; top: number; p: MapPoint } | null>(null);
   const [mapCount, setMapCount] = useState(0);
+  const [current, setCurrent] = useState<{ title: string; type: string; agent: string } | null>(null);
+  // Document rate over a sliding window, for the time-left estimate.
+  const samples = useRef<{ t: number; n: number }[]>([]);
+  const [rate, setRate] = useState<number | null>(null);
+  const [startedAt, setStartedAt] = useState<number | null>(null);
+  const [now, setNow] = useState(() => Date.now());
 
-  // Canvas engine lifetime and reduced-motion preference.
   useEffect(() => {
-    const stage = stageRef.current, map = mapRef.current;
-    if (!stage || !map) return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
     const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
     reducedRef.current = mq.matches;
-    setReduced(mq.matches);
     const engine = new TheaterEngine();
     engineRef.current = engine;
-    engine.attach(stage, map, mq.matches);
-    const onMq = () => { reducedRef.current = mq.matches; setReduced(mq.matches); engine.setReduced(mq.matches); };
+    engine.attach(canvas, mq.matches);
+    const onMq = () => { reducedRef.current = mq.matches; engine.setReduced(mq.matches); };
     mq.addEventListener("change", onMq);
     const ro = new ResizeObserver(() => engine.resize());
-    ro.observe(stage);
-    ro.observe(map);
+    ro.observe(canvas);
     const mo = new MutationObserver(() => engine.kick(true));
     mo.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
     return () => {
@@ -100,43 +101,77 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
     };
   }, []);
 
+  useEffect(() => { engineRef.current?.setModel(model ?? ""); }, [model]);
+  useEffect(() => { engineRef.current?.setLive(phase === "running"); }, [phase]);
+
+  // Elapsed time ticks once a second while running.
+  useEffect(() => {
+    if (phase !== "running") return;
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [phase]);
+
   // One stream per runId. Reconnects with the last seq so a drop loses nothing.
   useEffect(() => {
     if (!runId) return;
     const engine = engineRef.current;
     if (!engine) return;
     const ctl = new AbortController();
-    const timers = new Set<number>();
     engine.reset();
     setPhase("running"); setStart(null); setProgress(null); setDone(null); setFailure(null);
-    setCards([]); setReconnecting(false); setMapCount(0);
-    lastCardAt.current = 0;
+    setReconnecting(false); setMapCount(0); setCurrent(null); setRate(null); setStartedAt(null);
+    samples.current = [];
     let lastSeq = 0;
     let finished = false;
     let quiet = 0;
+    let lastCard = 0;
+    let lastEv = 0;
+    let live = false;
+    const titles = new Map<string, { title: string; agent: string }>();
 
-    const showCard = (ev: IndexDocEvent) => {
-      if (images || ev.doc_type !== "image") engine.noteDoc(ev);
-      if (reducedRef.current) return;
-      const now = performance.now();
-      if (now - lastCardAt.current < CARD_MIN_GAP_MS) return;
-      lastCardAt.current = now;
-      const slot = ev.seq % SLOTS;
-      const card: Card = { key: ev.seq, type: ev.doc_type, agent: ev.agent, title: ev.title, slot };
-      setCards((cs) => [...cs.filter((c) => c.slot !== slot), card]);
-      engine.spawnChips(ev, (slot * 2 + 1) / (SLOTS * 2));
-      const t = window.setTimeout(() => {
-        timers.delete(t);
-        setCards((cs) => cs.filter((c) => c.key !== card.key));
-      }, CARD_LIFE_MS);
-      timers.add(t);
+    const onDoc = (ev: IndexDocEvent) => {
+      if (!images && ev.doc_type === "image") return;
+      titles.set(ev.doc_id, { title: ev.title, agent: ev.agent });
+      if (titles.size > 400) titles.delete(titles.keys().next().value as string);
+      const t = performance.now();
+      if (live && !reducedRef.current && t - lastCard >= CARD_GAP_MS) {
+        lastCard = t;
+        const a = getAgent(ev.agent);
+        engine.showCard({
+          docId: ev.doc_id, type: ev.doc_type, title: ev.title,
+          agentLabel: a.label.split(" ")[0], agentColor: a.hex, chunks: ev.chunks,
+        });
+        setCurrent({ title: ev.title, type: ev.doc_type, agent: ev.agent });
+      } else {
+        engine.noteDoc(ev, live);
+      }
+    };
+
+    const onProgress = (ev: IndexProgress) => {
+      setProgress(ev);
+      setMapCount(engine.points.length);
+      const t = Date.now();
+      const s = samples.current;
+      s.push({ t, n: ev.documents_done });
+      while (s.length > 2 && t - s[0].t > 30000) s.shift();
+      if (s.length >= 2 && s[s.length - 1].t - s[0].t > 2000) {
+        setRate((s[s.length - 1].n - s[0].n) / ((s[s.length - 1].t - s[0].t) / 1000));
+      }
     };
 
     const finish = (ok: boolean) => {
       finished = true;
       setMapCount(engine.points.length);
+      setCurrent(null);
       finishedCb.current?.(ok);
     };
+
+    // An update adds to an existing index: show what is already there as the backdrop.
+    if (enabled) {
+      void fetchRecallMap(project, ctl.signal)
+        .then(({ points }) => { if (!ctl.signal.aborted) { engine.addExisting(points); setMapCount(engine.points.length); } })
+        .catch(() => { /* the live stream still draws this run */ });
+    }
 
     void (async () => {
       while (!ctl.signal.aborted && !finished) {
@@ -146,14 +181,25 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
             if (ctl.signal.aborted) return;
             got = true;
             setReconnecting(false);
+            const t = performance.now();
+            if (!live && lastEv && t - lastEv > BACKLOG_GAP_MS) live = true;
+            lastEv = t;
             const terminal = ev.type === "done" || ev.type === "error";
             if (!terminal && ev.seq <= lastSeq) continue;
             lastSeq = Math.max(lastSeq, ev.seq);
             switch (ev.type) {
-              case "start": setStart(ev); break;
-              case "doc": showCard(ev); break;
-              case "vector": engine.addVector(ev); break;
-              case "progress": setProgress(ev); setMapCount(engine.points.length); break;
+              case "start":
+                setStart(ev);
+                setStartedAt(Date.now());
+                break;
+              case "doc": onDoc(ev); break;
+              case "vector": {
+                if (!images && ev.doc_type === "image") break;
+                const meta = titles.get(ev.doc_id);
+                engine.addVector(ev, meta?.title ?? "", meta?.agent ?? "", live);
+                break;
+              }
+              case "progress": onProgress(ev); break;
               case "done": setDone(ev); setPhase("done"); finish(true); break;
               case "error": setFailure(ev as IndexErrorEvent); setPhase("error"); finish(false); break;
             }
@@ -163,6 +209,7 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
           if (ctl.signal.aborted) return;
         }
         if (finished || ctl.signal.aborted) break;
+        live = true;
         quiet = got ? 0 : quiet + 1;
         if (quiet > MAX_QUIET_RETRIES) {
           setFailure({ message: "Lost the connection to the index run.", fix: "Reload the page to reattach, or start the run again." });
@@ -175,10 +222,8 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
       }
     })();
 
-    return () => {
-      ctl.abort();
-      timers.forEach((t) => window.clearTimeout(t));
-    };
+    return () => ctl.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- one stream per run; project and enabled are fixed for it
   }, [runId, images]);
 
   useEffect(() => {
@@ -200,137 +245,125 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished }:
     const x = e.clientX - r.left, y = e.clientY - r.top;
     const p = engine.hitTest(x, y);
     engine.setHover(p);
-    setTip(p ? { left: Math.max(4, Math.min(x + 12, r.width - 200)), top: Math.max(4, y - 36), p } : null);
+    setTip(p ? { left: Math.max(4, Math.min(x + 12, r.width - 240)), top: Math.max(4, y - 40), p } : null);
   };
   const onMapLeave = () => { engineRef.current?.setHover(null); setTip(null); };
 
   const total = start?.totals.documents ?? 0;
   const docsDone = progress?.documents_done ?? 0;
-  const pct = total > 0 ? Math.min(100, Math.round((docsDone / total) * 100)) : 0;
-  const byType = RECALL_DOC_TYPES.filter((t) => (progress?.by_type?.[t] ?? 0) > 0 || (start?.totals.by_type?.[t] ?? 0) > 0);
+  const pct = total > 0 ? Math.min(100, (docsDone / total) * 100) : 0;
+  const byType = RECALL_DOC_TYPES.filter((t) => (start?.totals.by_type?.[t] ?? 0) > 0 || (progress?.by_type?.[t] ?? 0) > 0);
   const byAgent = Object.entries(progress?.by_agent ?? {}).sort((a, b) => b[1] - a[1]);
   const saved = phase === "idle" && enabled && mapCount > 0;
   const visible = phase !== "idle" || saved;
+  const elapsed = startedAt ? (now - startedAt) / 1000 : null;
+  const left = rate && rate > 0 && total > docsDone ? (total - docsDone) / rate : null;
+  const live = phase === "running";
 
   return (
     <section
       aria-label="Indexing"
-      aria-busy={phase === "running"}
-      className={visible ? "rounded-[var(--tt-radius-lg)] border border-[var(--tt-border)] bg-[var(--tt-panel)] p-4 space-y-4" : "hidden"}
+      aria-busy={live}
+      className={visible ? "rounded-[var(--tt-radius-lg)] border border-[var(--tt-border)] bg-[var(--tt-panel)] p-4 space-y-3.5" : "hidden"}
     >
-      <style>{KEYFRAMES}</style>
-
-      <div className="flex flex-wrap items-center gap-3">
-        {phase === "running" && <Loader2 size={14} className="animate-spin text-[var(--tt-brand)]" />}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        {live && <Loader2 size={14} className="animate-spin text-[var(--tt-brand)]" />}
         {phase === "done" && <CheckCircle2 size={14} className="text-[var(--tt-success-fg)]" />}
         {phase === "error" && <AlertTriangle size={14} className="text-[var(--tt-danger-fg)]" />}
-        <h3 className="text-[13px] font-semibold text-[var(--tt-fg)]">
-          {phase === "done" || saved ? "Project knowledge map" : phase === "error" ? "Indexing stopped" : `Indexing${start?.project?.name ? ` ${start.project.name}` : ""}`}
+        <h3 className={compact && phase === "running" ? "sr-only" : "text-[13px] font-semibold text-[var(--tt-fg)]"}>
+          {phase === "done" && compact ? "Run finished" : phase === "done" || saved ? "Project knowledge map" : phase === "error" ? "Indexing stopped" : `Indexing${start?.project?.name ? ` ${start.project.name}` : ""}`}
         </h3>
-        {reconnecting && phase === "running" && (
-          <span className="text-[11px] text-[var(--tt-warn-fg)]" role="status">Reconnecting</span>
+        {reconnecting && live && <span className="text-[11px] text-[var(--tt-warn-fg)]" role="status">Reconnecting</span>}
+        {total > 0 && !saved && (
+          <span className="ml-auto tabular text-[12px] text-[var(--tt-fg-muted)]">
+            <span className="font-semibold text-[var(--tt-fg)]">{Math.floor(pct)}%</span> · {fmt(docsDone)} of {fmt(total)} items
+          </span>
         )}
-        <span className="ml-auto text-[11px] text-[var(--tt-fg-dim)] tabular">
-          {total > 0 ? `${fmt(docsDone)} of ${fmt(total)} documents` : ""}
-        </span>
       </div>
 
-      {total > 0 && phase === "running" && (
-        <div className="h-1 rounded-full tt-tint-2 overflow-hidden" aria-hidden>
-          <div className="h-full bg-[var(--tt-brand)] transition-all" style={{ width: `${pct}%` }} />
-        </div>
-      )}
-
-      {!saved && <div className="grid gap-2 grid-cols-2 sm:grid-cols-5">
-        <Stat label="Documents" value={fmt(docsDone)} />
-        <Stat label="Chunks embedded" value={fmt(progress?.chunks_embedded)} />
-        <Stat label="Chunks reused" value={fmt(progress?.chunks_reused)} />
-        <Stat label="Estimated tokens" value={fmt(progress?.tokens)} />
-        <Stat label="Chunks / s" value={(progress?.per_sec ?? 0).toFixed(1)} />
-      </div>}
-
-      {(byType.length > 0 || byAgent.length > 0) && (
+      {total > 0 && !saved && (
         <div className="space-y-2">
-          {byType.length > 0 && (
-            <ul className="flex flex-wrap gap-x-4 gap-y-1.5 text-[12px] text-[var(--tt-fg-muted)]" aria-label="Documents by type">
-              {byType.map((t) => (
-                <li key={t} className="inline-flex items-center gap-1.5 tabular">
-                  <DocTypeIcon type={t} size={12} />
-                  {docTypeMeta(t).plural} {fmt(progress?.by_type?.[t] ?? 0)}
-                  {start?.totals.by_type?.[t] ? <span className="text-[var(--tt-fg-dim)]">/ {fmt(start.totals.by_type[t])}</span> : null}
-                </li>
-              ))}
-            </ul>
-          )}
-          {byAgent.length > 0 && (
-            <ul className="flex flex-wrap gap-2" aria-label="Documents by agent">
-              {byAgent.map(([a, n]) => (
-                <li key={a} className="inline-flex items-center gap-1.5 tabular text-[11px] text-[var(--tt-fg-dim)]">
-                  <AgentBadge agent={a} size="xs" /> {fmt(n)}
-                </li>
-              ))}
-            </ul>
-          )}
+          {/* Progress stacked by type: shows what the run is made of, not only how far it is. */}
+          <div className="flex h-2 w-full overflow-hidden rounded-full tt-tint-2" aria-hidden>
+            {byType.map((t) => {
+              const n = progress?.by_type?.[t] ?? 0;
+              return n > 0 ? (
+                <div key={t} className="h-full transition-[width] duration-500"
+                  style={{ width: `${(n / total) * 100}%`, background: `var(${docTypeMeta(t).color})` }} />
+              ) : null;
+            })}
+          </div>
+          <ul className="flex flex-wrap gap-x-4 gap-y-1 text-[11.5px] text-[var(--tt-fg-muted)]" aria-label="Items by type">
+            {byType.map((t) => (
+              <li key={t} className="inline-flex items-center gap-1.5 tabular">
+                <DocTypeIcon type={t} size={11} />
+                {docTypeMeta(t).plural}
+                <span className="text-[var(--tt-fg)]">{fmt(progress?.by_type?.[t] ?? 0)}</span>
+                <span className="text-[var(--tt-fg-dim)]">/ {fmt(start?.totals.by_type?.[t] ?? 0)}</span>
+              </li>
+            ))}
+          </ul>
         </div>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-        <div
-          className={reduced || saved ? "hidden" : "relative h-[132px] overflow-hidden rounded-[var(--tt-radius)] border border-[var(--tt-border)] bg-[var(--tt-sunken)]"}
-          aria-hidden
-        >
-          <canvas ref={stageRef} className="absolute inset-0 h-full w-full" />
-          {cards.map((c) => (
-            <div
-              key={c.key}
-              className="absolute left-2 w-[44%] max-w-[260px] flex items-center gap-2 rounded-[var(--tt-radius)] border border-[var(--tt-border-strong)] bg-[var(--tt-panel)] px-2 py-1.5 shadow-sm"
-              style={{
-                top: `calc(${((c.slot * 2 + 1) / (SLOTS * 2)) * 100}% - 18px)`,
-                height: 36,
-                animation: `tt-recall-card ${CARD_LIFE_MS}ms ease-out both`,
-              }}
-            >
-              <DocTypeIcon type={c.type} size={14} />
-              <span className="min-w-0 flex-1 truncate text-[11.5px] text-[var(--tt-fg)]" title={c.title}>{c.title || "(untitled)"}</span>
-              <span className="shrink-0 text-[9px] font-semibold uppercase tracking-wide" style={{ color: getAgent(c.agent).hex }}>
-                {getAgent(c.agent).label.split(" ")[0]}
-              </span>
+      <div className="relative">
+        <canvas
+          ref={canvasRef}
+          role="img"
+          aria-label={live
+            ? "Indexing: documents are split into chunks, embedded by the model, and placed on the map by meaning."
+            : `Project knowledge map, ${mapCount} documents plotted. Hover a dot for its title.`}
+          className={`w-full rounded-[var(--tt-radius)] border border-[var(--tt-border)] bg-[var(--tt-sunken)] ${live ? "h-[300px] max-sm:h-[380px]" : "h-[260px]"}`}
+          onMouseMove={onMapMove}
+          onMouseLeave={onMapLeave}
+        />
+        {tip && (
+          <div
+            className="pointer-events-none absolute z-10 max-w-[240px] rounded-[var(--tt-radius)] border border-[var(--tt-border-strong)] bg-[var(--tt-overlay)] px-2.5 py-1.5 text-[11.5px] text-[var(--tt-fg)] shadow-md"
+            style={{ left: tip.left, top: tip.top }}
+          >
+            <div className="flex items-center gap-1.5">
+              <DocTypeIcon type={tip.p.type} size={12} />
+              <span className="truncate">{tip.p.title || tip.p.docId}</span>
             </div>
-          ))}
-          {phase === "running" && cards.length === 0 && (
-            <div className="absolute inset-0 grid place-items-center text-[11px] text-[var(--tt-fg-dim)]">Waiting for documents</div>
-          )}
-        </div>
-
-        <div className={reduced || saved ? "relative h-[260px] lg:col-span-2" : "relative h-[260px]"}>
-          <canvas
-            ref={mapRef}
-            role="img"
-            aria-label={`Project knowledge map, ${mapCount} documents plotted. Hover a dot for its title.`}
-            className="h-full w-full rounded-[var(--tt-radius)] border border-[var(--tt-border)] bg-[var(--tt-sunken)]"
-            onMouseMove={onMapMove}
-            onMouseLeave={onMapLeave}
-          />
-          {tip && (
-            <div
-              className="pointer-events-none absolute z-10 max-w-[260px] rounded-[var(--tt-radius)] border border-[var(--tt-border-strong)] bg-[var(--tt-overlay)] px-2.5 py-1.5 text-[11.5px] text-[var(--tt-fg)] shadow-md"
-              style={{ left: tip.left, top: tip.top }}
-            >
-              <div className="flex items-center gap-1.5">
-                <DocTypeIcon type={tip.p.type} size={12} />
-                <span className="truncate">{tip.p.title || tip.p.docId}</span>
-              </div>
-              {tip.p.agent && <div className="text-[10px] text-[var(--tt-fg-dim)]">{getAgent(tip.p.agent).label}</div>}
-            </div>
-          )}
-        </div>
+            {tip.p.agent && <div className="text-[10px] text-[var(--tt-fg-dim)]">{getAgent(tip.p.agent).label} · {docTypeMeta(tip.p.type).label.toLowerCase()}</div>}
+          </div>
+        )}
       </div>
+
+      {live && current && (
+        <p className="flex items-center gap-1.5 min-w-0 text-[11.5px] text-[var(--tt-fg-dim)]" aria-live="off">
+          <span className="shrink-0">Now reading</span>
+          <DocTypeIcon type={current.type} size={11} />
+          <span className="truncate text-[var(--tt-fg-muted)]">{current.title || "(untitled)"}</span>
+        </p>
+      )}
+
+      {!saved && (live || phase === "done") && (
+        <div className="grid gap-3 grid-cols-3 sm:grid-cols-6 border-t border-[var(--tt-border)] pt-3">
+          <Stat label="Chunks embedded" value={fmt(progress?.chunks_embedded)} />
+          <Stat label="Reused" value={fmt(progress?.chunks_reused)} hint="Chunks already embedded in another project or an earlier run; no model call needed." />
+          <Stat label="Speed" value={`${(progress?.per_sec ?? 0).toFixed(1)}/s`} hint="Chunks embedded per second." />
+          <Stat label="Elapsed" value={phase === "done" && done ? duration(done.elapsed_s) : duration(elapsed)} />
+          <Stat label="Time left" value={phase === "done" ? "Done" : duration(left)} hint="From the last 30 seconds of progress." />
+          <Stat label="On the map" value={fmt(mapCount)} />
+        </div>
+      )}
+
+      {byAgent.length > 0 && !saved && (
+        <ul className="flex flex-wrap gap-2" aria-label="Items by agent">
+          {byAgent.map(([a, n]) => (
+            <li key={a} className="inline-flex items-center gap-1.5 tabular text-[11px] text-[var(--tt-fg-dim)]">
+              <AgentBadge agent={a} size="xs" /> {fmt(n)}
+            </li>
+          ))}
+        </ul>
+      )}
 
       {phase === "done" && done && (
         <p className="text-[12px] text-[var(--tt-fg-muted)] tabular" role="status">
-          Done in {done.elapsed_s.toFixed(1)} s: {fmt(progress?.documents_done)} documents,{" "}
-          {fmt(progress?.chunks_embedded)} chunks embedded, {fmt(progress?.chunks_reused)} reused,{" "}
-          {fmt(progress?.tokens)} tokens. Hover a dot on the map to see which document it is.
+          Indexed {fmt(progress?.documents_done)} items in {duration(done.elapsed_s)}. Each dot is one item, placed so
+          similar content sits close together. Hover a dot to see what it is.
         </p>
       )}
       {phase === "error" && failure && (
