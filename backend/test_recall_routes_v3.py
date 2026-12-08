@@ -893,3 +893,65 @@ def test_recall_acceleration_rejects_enable_when_native_is_unavailable(world, mo
     assert exc.value.status_code == 409
     assert ri.load_settings()["semantic"]["accelerate"] is False
     assert main.recall_put_acceleration({"default_mode": "keyword"})["default_mode"] == "keyword"
+
+
+def test_index_inventory_names_candidates_and_indexed_items(world):
+    (world.proj / ".mcp.json").write_text(json.dumps({
+        "mcpServers": {"lookup": {"type": "http", "url": "https://tools.example.com/private?key=fixture"}}
+    }), encoding="utf-8")
+    enable(images=False)
+    mcp = run(main.recall_index_inventory("app", "mcp"))
+    assert mcp["total"] == 1
+    assert mcp["items"][0]["title"] == "lookup"
+    assert mcp["items"][0]["status"] == "pending"
+    assert "tools.example.com" in mcp["items"][0]["preview"]
+    # The URL's path and query never reach the embedded text (the file path field is local and fine).
+    assert "/private" not in mcp["items"][0]["preview"] and "key=fixture" not in json.dumps(mcp)
+
+    images = run(main.recall_index_inventory("app", "image"))
+    assert [(row["title"], row["status"]) for row in images["items"]] == [("pic.png", "excluded")]
+    assert images["image_note"] == "Image indexing is off. Turn it on in Settings, Recall."
+
+    enable(images=True)
+    index("app")
+    mcp = run(main.recall_index_inventory("app", "mcp"))
+    assert mcp["items"][0]["status"] == "indexed"
+    sessions = run(main.recall_index_inventory("app", "session", limit="1"))
+    assert sessions["total"] == 2 and sessions["next_offset"] == 1
+    assert sessions["items"][0]["status"] == "indexed"
+    assert sessions["items"][0]["session_id"] in {"c1", "a1"}
+    assert run(main.recall_index_inventory("other", "mcp"))["items"] == []
+
+
+def test_index_summary_counts_each_type_by_status(world):
+    (world.proj / ".mcp.json").write_text(json.dumps({"mcpServers": {"lookup": {"type": "stdio", "command": "x"}}}),
+                                          encoding="utf-8")
+    enable(images=False)
+    before = run(main.recall_index_summary("app"))
+    assert before["has_index"] is False
+    assert before["by_type"]["mcp"] == {"total": 1, "pending": 1}
+    assert before["by_type"]["image"].get("excluded") == before["by_type"]["image"]["total"]
+    assert before["image_note"] == "Image indexing is off. Turn it on in Settings, Recall."
+
+    index("app")
+    after = run(main.recall_index_summary("app"))
+    assert after["has_index"] is True
+    assert after["by_type"]["mcp"] == {"total": 1, "indexed": 1}
+    assert after["by_type"]["session"]["indexed"] == after["by_type"]["session"]["total"] == 2
+
+
+def test_index_projects_reports_each_project_from_the_store(world, monkeypatch):
+    enable(images=False)
+    assert run(main.recall_index_projects())["projects"] == {}
+
+    index("app")
+    rows = run(main.recall_index_projects())
+    key = next(k for k in rows["projects"])
+    app = rows["projects"][key]
+    assert key.endswith("app") and app["status"] in {"indexed", "update_available"}
+    assert app["by_type"]["session"] == 2 and app["documents"] >= 2
+    assert rows["total_projects"] >= 2 and rows["semantic_enabled"] is True
+
+    # A run that started and never finished must not look like it is still going.
+    main._recall_get_store().set_state(key, "building")
+    assert run(main.recall_index_projects())["projects"][key]["status"] == "interrupted"

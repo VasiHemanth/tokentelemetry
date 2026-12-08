@@ -636,6 +636,34 @@ class VectorStore:
                          "content_fp": r[9], "chunks": r[10], "indexed_at": r[11]}
         return out
 
+    def project_summaries(self) -> Dict[str, Dict[str, Any]]:
+        """Lock and stored document counts of every project that has a lock.
+        Two queries, no filesystem work: cheap enough for the project picker."""
+        conn = self._conn()
+        try:
+            locks = conn.execute("SELECT project_key, lock_json, state, updated_at FROM locks").fetchall()
+            counts = conn.execute(
+                "SELECT project_key, type, COUNT(*), SUM(chunks > 0), SUM(chunks) "
+                "FROM documents GROUP BY project_key, type").fetchall()
+        finally:
+            conn.close()
+        out: Dict[str, Dict[str, Any]] = {}
+        for key, lock_json, state, updated_at in locks:
+            try:
+                lock = json.loads(lock_json)
+            except ValueError:
+                lock = {}
+            out[key] = {"state": state, "updated_at": updated_at, "lock": lock,
+                        "by_type": {}, "documents": 0, "chunks": 0}
+        for key, doc_type, n, searchable, chunks in counts:
+            row = out.get(key)
+            if row is None:
+                continue
+            row["by_type"][doc_type] = int(searchable or 0)
+            row["documents"] += int(searchable or 0)
+            row["chunks"] += int(chunks or 0)
+        return out
+
     def project_map(self, project_key: str, images: bool = True) -> List[Dict[str, Any]]:
         """Project the first stored chunk of each indexed document."""
         conn = self._conn()

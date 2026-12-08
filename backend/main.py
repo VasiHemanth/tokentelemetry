@@ -13104,6 +13104,158 @@ async def recall_index_delta(project: Optional[str] = None):
     return delta
 
 
+_RECALL_INVENTORY_ORDER = {"pending": 0, "changed": 1, "indexed": 2, "unreadable": 3, "excluded": 4, "removed": 5}
+
+
+def _recall_inventory_rows(sessions, project: str):
+    """Blocking. Every discovered or stored document of a project with its
+    index status: (project dict, rows, image note, has a stored index)."""
+    proj, _metas, raw = _recall_project_sessions(sessions, project)
+    if proj is None:
+        raise HTTPException(status_code=404, detail="project not found")
+
+    sem = _recall_index.load_settings()["semantic"]
+    images = False
+    image_note = None
+    if not sem["enabled"]:
+        image_note = "Semantic search is off, so nothing is embedded yet."
+    elif not sem["images"]:
+        image_note = "Image indexing is off. Turn it on in Settings, Recall."
+    else:
+        try:
+            images = bool(_recall_embedder(sem).supports_images)
+        except _RECALL_EMBED_ERRORS:
+            image_note = "Set up an embedding provider to check image support."
+        else:
+            if not images:
+                image_note = "The current embedding model cannot index images."
+
+    found = _recall_index_documents(_recall_discover(proj["key"], raw)["documents"], images)
+    discovered = {doc["doc_id"]: doc for doc in found}
+    stored = _recall_get_store().documents(proj["key"])
+    rows = []
+    for did in discovered.keys() | stored.keys():
+        candidate, saved = discovered.get(did), stored.get(did)
+        doc = candidate or saved
+        kind = doc["type"]
+        chunks = saved["chunks"] if saved else 0
+        source = doc.get("source") or {}
+        linked_inline = (source.get("kind") == "inline_image"
+                         and _recall_index.session_doc_id(doc["agent"], source.get("session_id")) in discovered)
+        if kind == "image" and not images:
+            status = "excluded"
+        elif candidate is None and not linked_inline:
+            status = "removed"
+        elif saved is None:
+            status = "pending"
+        elif candidate is not None and candidate["cheap_fp"] != saved["cheap_fp"]:
+            status = "changed"
+        else:
+            status = "indexed" if chunks else "unreadable"
+        rows.append({
+            "doc_id": did,
+            "type": kind,
+            "title": _recall.redact(doc["title"] or ""),
+            "agent": doc["agent"], "scope": doc["scope"],
+            "status": status, "chunks": chunks,
+            "session_id": source.get("id") if kind == "session" else source.get("session_id"),
+            "path": _recall.redact(source["path"]) if isinstance(source.get("path"), str) else None,
+            "preview": _recall.redact(doc.get("text") or "") if kind == "mcp" else "",
+            "mtime": doc["mtime"],
+        })
+    # Work still to do first, then what is searchable.
+    rows.sort(key=lambda r: (_RECALL_INVENTORY_ORDER[r["status"]], -(r["mtime"] or 0), r["doc_id"]))
+    return proj, rows, image_note, bool(stored)
+
+
+def _recall_inventory(sessions, project: str, kind: str, offset: int, limit: int):
+    _proj, rows, image_note, has_index = _recall_inventory_rows(sessions, project)
+    items = [r for r in rows if r["type"] == kind]
+    next_offset = offset + limit if offset + limit < len(items) else None
+    return {"items": items[offset:offset + limit], "total": len(items), "next_offset": next_offset,
+            "image_note": image_note if kind == "image" else None, "has_index": has_index}
+
+
+def _recall_inventory_summary(sessions, project: str):
+    proj, rows, image_note, has_index = _recall_inventory_rows(sessions, project)
+    by_type: Dict[str, Dict[str, int]] = {t: {"total": 0} for t in _recall_index.DOC_TYPES}
+    for r in rows:
+        if r["status"] == "removed":
+            continue  # gone from disk; it only matters to the next run, which drops it
+        counts = by_type.setdefault(r["type"], {"total": 0})
+        counts["total"] += 1
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    return {"project": {"key": proj["key"], "name": proj["name"]}, "by_type": by_type,
+            "image_note": image_note, "has_index": has_index}
+
+
+@app.get("/recall/index/summary")
+async def recall_index_summary(project: Optional[str] = None):
+    """Per-type counts by index status, from one discovery pass."""
+    if not project or not project.strip():
+        raise HTTPException(status_code=400, detail="project is required")
+    sessions = await get_sessions_cached()
+    return await _recall_asyncio.to_thread(_recall_inventory_summary, sessions, project.strip())
+
+
+def _recall_index_projects_view(sessions):
+    """Blocking. Index state of every project, from the store alone (no
+    discovery), for the project picker. A project without an entry has never
+    been indexed."""
+    listed = _recall.list_projects(sessions, unassigned=ANTIGRAVITY_UNASSIGNED)["projects"]
+    last = {p["key"]: p["last_ts"] for p in listed}
+    sem = _recall_index.load_settings()["semantic"]
+    identity = None
+    if sem["enabled"]:
+        try:
+            identity = dict(_recall_embedder(sem).identity)
+        except _RECALL_EMBED_ERRORS:
+            identity = None
+    summaries = _recall_get_store().project_summaries()
+    job = _recall_status_view(_recall_job)
+    running = (job.get("project") or {}).get("key") if job.get("state") == "running" else None
+    out = {}
+    for key, row in summaries.items():
+        lock = row.pop("lock")
+        state = row["state"]
+        if key == running:
+            status = "indexing"
+        elif state == "building":
+            status = "interrupted"  # a run started and never finished
+        elif state == "model_changed" or (identity and _recall_index.identity_mismatch(lock, identity)):
+            status = "model_changed"
+        elif last.get(key) and row["updated_at"] and last[key] > row["updated_at"]:
+            # Cheap hint only (newer session activity); the selected project's
+            # exact delta comes from /recall/index/delta.
+            status = "update_available"
+        else:
+            status = "indexed"
+        out[key] = {**row, "status": status, "model": lock.get("model")}
+    if running and running not in out:
+        out[running] = {"status": "indexing", "state": "building", "updated_at": None,
+                        "by_type": {}, "documents": 0, "chunks": 0, "model": None}
+    return {"projects": out, "total_projects": len(listed), "semantic_enabled": bool(sem["enabled"])}
+
+
+@app.get("/recall/index/projects")
+async def recall_index_projects():
+    sessions = await get_sessions_cached()
+    return await _recall_asyncio.to_thread(_recall_index_projects_view, sessions)
+
+
+@app.get("/recall/index/inventory")
+async def recall_index_inventory(project: Optional[str] = None, kind: Optional[str] = None,
+                                 offset: Optional[str] = None, limit: Optional[str] = None):
+    if not project or not project.strip():
+        raise HTTPException(status_code=400, detail="project is required")
+    if kind not in _recall_index.DOC_TYPES:
+        raise HTTPException(status_code=400, detail="Choose a valid Recall content type.")
+    start = _recall_int(offset, "offset", 0, 0, 10**6)
+    size = _recall_int(limit, "limit", 12, 1, 50)
+    sessions = await get_sessions_cached()
+    return await _recall_asyncio.to_thread(_recall_inventory, sessions, project.strip(), kind, start, size)
+
+
 def _recall_sample_texts(docs, n: int = _recall_capability.SPEED_SAMPLE) -> List[str]:
     """Up to n real chunks from the project for the speed test: documents
     first, then a few sessions."""

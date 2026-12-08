@@ -5,7 +5,7 @@ import { Settings2, Sparkles, Check, Loader2, RefreshCw, CreditCard, Bot, Databa
 import { cn } from "@/lib/cn";
 import { PageHeader, Section, Card, CardHeader, CardTitle, Button, Badge, Skeleton } from "@/components/ui";
 import { BackendPicker } from "@/components/summarizer/BackendPicker";
-import { SearchPreferences } from "@/components/recall/SearchPreferences";
+import { RecallEngineSettings } from "@/components/recall/RecallEngineSettings";
 import { BillingSettings } from "@/components/settings/BillingSettings";
 import { AgentFeatureFlags } from "@/components/settings/AgentFeatureFlags";
 import { RetentionSettings } from "@/components/settings/RetentionSettings";
@@ -324,7 +324,7 @@ export default function SettingsPage() {
           </>
         ))}
 
-        {cat("recall", <SearchPreferences />)}
+        {cat("recall", <RecallEngineSettings />)}
 
         {cat("billing", (
           <Section

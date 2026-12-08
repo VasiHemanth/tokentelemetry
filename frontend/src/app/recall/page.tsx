@@ -1,7 +1,8 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { History, Search, AlertTriangle, RotateCw, MessageSquare } from "lucide-react";
+import { History, Search, AlertTriangle, RotateCw, MessageSquare, SlidersHorizontal, Settings2 } from "lucide-react";
+import Link from "next/link";
 
 import { useResource } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -9,9 +10,9 @@ import {
   PageHeader, Card, Button, EmptyState, Skeleton, AgentBadge,
 } from "@/components/ui";
 import { AskPanel } from "@/components/recall/AskPanel";
-import { SearchPreferences } from "@/components/recall/SearchPreferences";
-import { SemanticControl, useRecallSemantic, type RecallSemantic } from "@/components/recall/SemanticControl";
-import { ProjectKnowledge } from "@/components/recall/ProjectKnowledge";
+import { useRecallSemantic, type RecallSemantic } from "@/components/recall/SemanticControl";
+import { ProjectPicker, coverageText, type IndexStatus } from "@/components/recall/ProjectPicker";
+import { ProjectIndexBar, RECALL_SETTINGS_HREF } from "@/components/recall/ProjectIndexBar";
 import { resolveRecallProject } from "@/lib/recallPure";
 import { DocHitCard } from "@/components/recall/DocHit";
 import { DocumentDrawer, type OpenDoc } from "@/components/recall/DocumentDrawer";
@@ -21,7 +22,7 @@ import {
   RECALL_DEFAULT_MAX_SESSIONS, RECALL_WIDE_MAX_SESSIONS, RECALL_DOC_TYPES,
   fetchRecallSearch, queryNeedles, recallSessionsPath, localDayKey, localDayLabel,
   type RecallProjectsResponse, type RecallSessionsResponse, type RecallSearchResponse,
-  type RecallSession, type RecallMode, type RecallDocType,
+  type RecallSession, type RecallMode, type RecallDocType, type RecallIndexProjects,
 } from "@/lib/recall";
 
 const STORAGE_KEY = "tt-recall-project";
@@ -60,6 +61,10 @@ export default function RecallPage() {
   // Project asked for in the URL (?project=), resolved once the project list has loaded.
   const [wanted, setWanted] = useState<string | null>(null);
   const sem = useRecallSemantic();
+  const { data: indexData, refetch: refetchIndex } = useResource<RecallIndexProjects>("/recall/index/projects");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const [exactStatus, setExactStatus] = useState<{ key: string; status: IndexStatus | null } | null>(null);
   const semEnabled = !!sem.settings?.semantic.enabled;
   const defaultMode: RecallMode = sem.settings?.semantic.default_mode ?? "keyword";
   const defaultForTypes = types.some((type) => type !== "session") ? "hybrid" : defaultMode;
@@ -123,23 +128,33 @@ export default function RecallPage() {
   const searchMore = () =>
     setSubmitted((s) => (s ? { ...s, maxSessions: RECALL_WIDE_MAX_SESSIONS, nonce: s.nonce + 1 } : s));
 
-  const knowledgeRef = useRef<HTMLDivElement>(null);
+  const statusRef = useRef<HTMLDivElement>(null);
   const showIndexPanel = () => {
-    const el = knowledgeRef.current;
+    const el = statusRef.current;
     if (!el) return;
     el.scrollIntoView({ behavior: "smooth", block: "center" });
     el.focus({ preventScroll: true });
   };
+  const activeFilters = activeAgents.length + (semEnabled ? types.length : 0);
 
-  const retrievalSettings = (
-    <div ref={knowledgeRef} tabIndex={-1} className="space-y-3 outline-none">
-      <SemanticControl sem={sem} project={effectiveProject} projectName={selected?.name ?? null} showBuild={!selected} />
-      <SearchPreferences onDefaultModeChange={(default_mode) => sem.setSettings((settings) =>
-        settings ? { ...settings, semantic: { ...settings.semantic, default_mode } } : settings
-      )} />
-      {selected && <ProjectKnowledge key={selected.key} project={selected.key} projectName={selected.name} sem={sem} />}
-    </div>
-  );
+  const filtersButton = (agentOptions.length > 1 || (tab === "search" && semEnabled)) ? (
+              <button
+                type="button"
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-[var(--tt-radius)] border text-[12px] font-medium transition-colors",
+                  filtersOpen || activeFilters > 0
+                    ? "border-[color:var(--tt-brand)]/40 text-[var(--tt-fg)]"
+                    : "border-[var(--tt-border)] text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)]",
+                )}
+              >
+                <SlidersHorizontal size={12} /> Filters
+                {activeFilters > 0 && (
+                  <span className="tabular rounded-full bg-[color:var(--tt-brand-glow)] px-1.5 text-[10.5px] text-[var(--tt-brand)]">{activeFilters}</span>
+                )}
+              </button>
+  ) : null;
 
   return (
     <div className={cn(
@@ -185,20 +200,16 @@ export default function RecallPage() {
       ) : (
         <>
           <div className="flex flex-col sm:flex-row gap-3">
-            <select
-              aria-label="Project"
+            <ProjectPicker
+              projects={projects}
+              index={indexData ?? null}
               value={effectiveProject}
+              onChange={pickProject}
               disabled={projectsLoading || !hydrated}
-              onChange={(e) => pickProject(e.target.value)}
-              className="h-9 sm:w-[300px] shrink-0 px-3 rounded-[var(--tt-radius)] bg-[var(--tt-panel)] border border-[var(--tt-border)] text-[13px] text-[var(--tt-fg)] hover:border-[var(--tt-border-strong)] focus:outline-none focus:ring-1 focus:ring-[color:var(--tt-brand)]/30"
-            >
-              <option value={ALL}>All projects</option>
-              {projects.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
+              open={pickerOpen}
+              onOpenChange={setPickerOpen}
+              selectedStatus={exactStatus && exactStatus.key === effectiveProject ? exactStatus.status : null}
+            />
             {tab === "search" && (<div className="relative flex-1">
               <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--tt-fg-dim)] pointer-events-none" />
               <input
@@ -211,104 +222,128 @@ export default function RecallPage() {
                 className="w-full h-9 pl-9 pr-3 rounded-[var(--tt-radius)] bg-[var(--tt-panel)] border border-[var(--tt-border)] text-[13px] text-[var(--tt-fg)] placeholder:text-[var(--tt-fg-faint)] hover:border-[var(--tt-border-strong)] focus:border-[color:var(--tt-brand)]/40 focus:outline-none focus:ring-1 focus:ring-[color:var(--tt-brand)]/30 transition-colors"
               />
             </div>)}
+            {tab === "ask" && filtersButton}
           </div>
-          {tab === "search" && (<p className="text-[11px] text-[var(--tt-fg-dim)] -mt-3">
-            Press Enter to search. Put a phrase in double quotes to require it verbatim. Secrets are redacted in results.
-          </p>)}
 
-          {/* One agent row: it shows which agents worked on the project and
-              filters by them. No agent selected means all agents. */}
-          {agentOptions.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by agent">
-              <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--tt-fg-dim)]">Agents</span>
-              {agentOptions.map((a) => {
-                const on = activeAgents.includes(a);
-                return (
-                  <button
-                    key={a}
-                    type="button"
-                    aria-pressed={on}
-                    disabled={agentOptions.length < 2}
-                    title={agentOptions.length < 2 ? undefined : on ? "Remove from filter" : "Only show this agent"}
-                    onClick={() => toggleAgent(a)}
-                    className={cn(
-                      "rounded-full transition-opacity disabled:cursor-default",
-                      activeAgents.length > 0 && !on && "opacity-45 hover:opacity-80",
-                      on && "ring-1 ring-[color:var(--tt-brand)]/50 ring-offset-1 ring-offset-[var(--tt-bg)]",
-                    )}
-                  >
-                    <AgentBadge agent={a} />
-                  </button>
-                );
-              })}
-              {selected && (
-                <span className="text-[11px] tabular text-[var(--tt-fg-dim)]">{selected.session_count} sessions</span>
+          {/* Second row: match mode (how the query is matched) and the filters toggle. */}
+          {tab === "search" && <div className="-mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+            {tab === "search" && semEnabled && (
+              <div role="radiogroup" aria-label="How results are matched"
+                className="inline-flex rounded-[var(--tt-radius)] border border-[var(--tt-border)] p-0.5">
+                {(["keyword", "hybrid", "semantic"] as const).map((m) => {
+                  const on = effectiveMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      role="radio"
+                      aria-checked={on}
+                      title={MATCH_LABELS[m].hint}
+                      onClick={() => {
+                        setMode(m);
+                        setSubmitted((s) => (s ? { ...s, nonce: s.nonce + 1 } : s));
+                      }}
+                      className={cn(
+                        "h-6 px-2.5 rounded-[calc(var(--tt-radius)-2px)] text-[11.5px] font-medium transition-colors",
+                        on ? "bg-[color:var(--tt-brand-glow)] text-[var(--tt-brand)]" : "text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)]",
+                      )}
+                    >
+                      {MATCH_LABELS[m].label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {tab === "search" && filtersButton}
+            {tab === "search" && (
+              <span className="text-[11px] text-[var(--tt-fg-dim)]">
+                Enter to search. Quote a phrase to require it verbatim. Secrets are redacted.
+              </span>
+            )}
+          </div>}
+
+          {filtersOpen && (
+            <div className="space-y-2.5 rounded-[var(--tt-radius-lg)] border border-[var(--tt-border)] bg-[var(--tt-panel)] px-3.5 py-3">
+              {agentOptions.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by agent">
+                  <span className="w-12 text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--tt-fg-dim)]">Agents</span>
+                  {agentOptions.map((a) => {
+                    const on = activeAgents.includes(a);
+                    return (
+                      <button
+                        key={a}
+                        type="button"
+                        aria-pressed={on}
+                        disabled={agentOptions.length < 2}
+                        title={agentOptions.length < 2 ? undefined : on ? "Remove from filter" : "Only show this agent"}
+                        onClick={() => toggleAgent(a)}
+                        className={cn(
+                          "rounded-full transition-opacity disabled:cursor-default",
+                          activeAgents.length > 0 && !on && "opacity-45 hover:opacity-80",
+                          on && "ring-1 ring-[color:var(--tt-brand)]/50 ring-offset-1 ring-offset-[var(--tt-bg)]",
+                        )}
+                      >
+                        <AgentBadge agent={a} />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {tab === "search" && semEnabled && (
+                <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by type">
+                  <span className="w-12 text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--tt-fg-dim)]">Types</span>
+                  {RECALL_DOC_TYPES.map((t) => {
+                    const on = types.includes(t);
+                    return (
+                      <button
+                        key={t}
+                        type="button"
+                        aria-pressed={on}
+                        onClick={() => toggleType(t)}
+                        className={cn(
+                          "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border text-[12px] font-medium transition-colors",
+                          on
+                            ? "border-[color:var(--tt-brand)]/40 text-[var(--tt-brand)] bg-[color:var(--tt-brand-glow)]"
+                            : "border-[var(--tt-border)] text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)] hover:tt-tint-1",
+                        )}
+                      >
+                        <DocTypeIcon type={t} size={12} />
+                        {docTypeMeta(t).label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              {activeFilters > 0 && (
+                <button type="button" onClick={() => { setAgents([]); setTypes([]); setSubmitted((s) => (s ? { ...s, nonce: s.nonce + 1 } : s)); }}
+                  className="text-[11.5px] text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)] underline-offset-2 hover:underline">
+                  Clear filters
+                </button>
               )}
             </div>
           )}
 
-          {tab === "ask" ? (
-            <details className="rounded-[var(--tt-radius)] border border-[var(--tt-border)] p-3">
-              <summary className="cursor-pointer text-[12px] font-medium text-[var(--tt-fg-muted)]">Search and indexing settings</summary>
-              <div className="mt-3 space-y-3">{retrievalSettings}</div>
-            </details>
-          ) : retrievalSettings}
-
-          {tab === "search" && semEnabled && (
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Filter by type">
-              <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--tt-fg-dim)]">Types</span>
-              {RECALL_DOC_TYPES.map((t) => {
-                const on = types.includes(t);
-                return (
-                  <button
-                    key={t}
-                    type="button"
-                    aria-pressed={on}
-                    onClick={() => toggleType(t)}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border text-[12px] font-medium transition-colors",
-                      on
-                        ? "border-[color:var(--tt-brand)]/40 text-[var(--tt-brand)] bg-[color:var(--tt-brand-glow)]"
-                        : "border-[var(--tt-border)] text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)] hover:tt-tint-1",
-                    )}
-                  >
-                    <DocTypeIcon type={t} size={12} />
-                    {docTypeMeta(t).label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {tab === "search" && semEnabled && (
-            <div className="flex flex-wrap items-center gap-2" role="group" aria-label="How results are matched">
-              {/* Not a filter: this picks how the query is matched. Filters are project, agents and types. */}
-              <span className="text-[10px] font-semibold uppercase tracking-[0.18em] text-[var(--tt-fg-dim)]">Match</span>
-              {(["keyword", "hybrid", "semantic"] as const).map((m) => {
-                const on = effectiveMode === m;
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    aria-pressed={on}
-                    title={MATCH_LABELS[m].hint}
-                    onClick={() => {
-                      setMode(m);
-                      setSubmitted((s) => (s ? { ...s, nonce: s.nonce + 1 } : s));
-                    }}
-                    className={cn(
-                      "h-7 px-2.5 rounded-full border text-[12px] font-medium capitalize transition-colors",
-                      on
-                        ? "border-[color:var(--tt-brand)]/40 text-[var(--tt-brand)] bg-[color:var(--tt-brand-glow)]"
-                        : "border-[var(--tt-border)] text-[var(--tt-fg-muted)] hover:text-[var(--tt-fg)] hover:tt-tint-1",
-                    )}
-                  >
-                    {MATCH_LABELS[m].label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
+          <div ref={statusRef} tabIndex={-1} className="outline-none">
+            {selected ? (
+              <ProjectIndexBar
+                key={selected.key}
+                project={selected.key}
+                projectName={selected.name}
+                sessionCount={selected.session_count}
+                sem={sem}
+                picker={indexData?.projects[selected.key]}
+                onIndexChanged={refetchIndex}
+                onStatus={(status) => setExactStatus({ key: selected.key, status })}
+              />
+            ) : (
+              <AllProjectsCoverage
+                ready={!projectsLoading && !!sem.settings}
+                semEnabled={semEnabled}
+                coverage={coverageText(indexData ?? null, projects)}
+                onManage={() => setPickerOpen(true)}
+              />
+            )}
+          </div>
 
           {tab === "ask" ? (
             <AskPanel project={effectiveProject} projectName={selected?.name ?? null} agents={activeAgents} />
@@ -335,6 +370,29 @@ export default function RecallPage() {
             />
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+function AllProjectsCoverage({ ready, semEnabled, coverage, onManage }: {
+  ready: boolean; semEnabled: boolean; coverage: string; onManage: () => void;
+}) {
+  if (!ready) return <div className="h-11 rounded-[var(--tt-radius-lg)] tt-tint-1 animate-pulse" aria-busy />;
+  return (
+    <div role="status" className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-[var(--tt-radius-lg)] border border-[var(--tt-border)] bg-[var(--tt-panel)] px-3.5 py-2.5 text-[12.5px] text-[var(--tt-fg-muted)]">
+      <p className="flex-1 min-w-[240px]">
+        <span className="font-medium text-[var(--tt-fg)]">Exact-word search covers every session.</span>{" "}
+        {semEnabled
+          ? <span className="tabular">{coverage}; meaning search is per project.</span>
+          : "Meaning search is off."}
+      </p>
+      {semEnabled ? (
+        <Button size="sm" variant="ghost" onClick={onManage}>Manage indexes</Button>
+      ) : (
+        <Link href={RECALL_SETTINGS_HREF} className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--tt-brand)] hover:underline">
+          <Settings2 size={12} /> Set up meaning search
+        </Link>
       )}
     </div>
   );
@@ -543,7 +601,7 @@ function SearchResults({ submitted, project, agents, showProject, onSearchMore, 
           </span>
           {sem.index?.state !== "running" && (project ? (
             <Button size="sm" onClick={onShowIndex}>
-              {`Build index for ${projectName ?? "this project"}`}
+              {`Index ${projectName ?? "this project"}`}
             </Button>
           ) : (
             // Indexes are per project; the backend has no all-projects build.
