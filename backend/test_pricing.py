@@ -25,6 +25,13 @@ WRITE_RATE = IN_RATE * 1.25  # 3.75
 MTOK = 1_000_000
 
 
+def test_direct_minimax_m4_uses_documented_rates():
+    for provider in (None, "minimax"):
+        assert calculate_cost("MiniMax-M4", MTOK, 0, provider=provider) == 0.8
+        assert calculate_cost("MiniMax-M4", 0, MTOK, provider=provider) == 3.1
+        assert calculate_cost("MiniMax-M4", 0, 0, MTOK, provider=provider) == 0.05
+
+
 def test_cache_write_priced_at_1_25x_input():
     """1M cache-write tokens cost exactly 1.25x the input rate."""
     cost = calculate_cost(SONNET, 0, 0, 0, cache_creation_tokens=MTOK)
