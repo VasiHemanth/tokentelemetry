@@ -184,6 +184,7 @@ PRICING = {
     "moonshot-v1-128k-vision-preview": {"in": 2.00, "out": 5.00, "cached_read": None},
 
     # --- MiniMax (direct) ---
+    "minimax-m4":                   {"in": 0.80,  "out": 3.10,  "cached_read": 0.05},
     "minimax-m2.7":                 {"in": 0.30,  "out": 1.20,  "cached_read": 0.06},
     "minimax-m2.7-highspeed":       {"in": 0.60,  "out": 2.40,  "cached_read": 0.06},
     "minimax-m2.5":                 {"in": 0.30,  "out": 1.20,  "cached_read": 0.03},
@@ -219,6 +220,7 @@ PRICING = {
 # we use this when available to capture markup/discount on aggregator providers.
 # Key: (provider_lower, model_id_lower)
 PRICING_BY_PROVIDER = {
+    ("minimax", "minimax-m4"): PRICING["minimax-m4"],
     # --- Anthropic (direct) ---
     # Pinned for the same reason as the DeepSeek block below: the overlay only
     # yields to an inline entry, so without these tuples a provider-qualified
