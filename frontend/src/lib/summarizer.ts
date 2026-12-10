@@ -68,6 +68,7 @@ export const ENDPOINT_PRESETS: EndpointPreset[] = [
     model: "orcarouter/fusion",
     refUrl: "https://www.orcarouter.ai/ref/ref_cdcd52dcf72dbbc6f881",
   },
+  { label: "Nodecode", endpoint: "https://api.nodecode.ai/v1", model: "nodecode-cyber-v1" },
   { label: "Local (llama.cpp)", endpoint: "http://localhost:8080/v1", model: null },
 ];
 
