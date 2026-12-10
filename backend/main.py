@@ -14339,6 +14339,83 @@ async def get_budgets():
 
 
 # ---------------------------------------------------------------------------
+# Spend Watch (backend/spend_watch/, docs/adr/0009-spend-watch-agent.md)
+#
+# Only the wiring lives here: the package gets this machine's data and the
+# summarizer through injected callables, so a future team collector can swap
+# the session source without touching the detectors. Off by default: the
+# scheduler task idles until the user turns Spend Watch on, and nothing is
+# sent while it is off.
+# ---------------------------------------------------------------------------
+from spend_watch import api as _sw_api, engine as _sw_engine, source as _sw_source  # noqa: E402
+
+
+async def _spend_watch_rows(start: datetime, end: datetime) -> List[Dict[str, Any]]:
+    """SessionSource for this machine: the /analytics merge, normalized."""
+    sessions = await _merged_sessions(
+        start.astimezone(timezone.utc).isoformat(), end.astimezone(timezone.utc).isoformat(),
+        [], [], [], include_live=True)
+    return await _asyncio.to_thread(_sw_source.rows_in_range, sessions, start, end)
+
+
+async def _spend_watch_budgets(now_local: datetime) -> List[Dict[str, Any]]:
+    """Budget statuses exactly as /budgets computes them, without emitting the
+    budget notifications (that stays /budgets' job)."""
+    budgets = await _asyncio.to_thread(load_budgets)
+    if not budgets:
+        return []
+    sessions = await get_sessions_cached()
+    return await _asyncio.to_thread(
+        lambda: [_compute_budget_status(b, sessions, now_local) for b in budgets])
+
+
+def _spend_watch_events(agent: str, session_id: str):
+    detail = _load_session_detail(session_id, agent)
+    if isinstance(detail, dict) and detail.get("error"):
+        return None
+    return _summaries.normalize_detail(detail)
+
+
+def _spend_watch_llm():
+    """The configured summarizer as (prompt, timeout) -> text, or None when AI
+    summaries are off or the backend is unavailable."""
+    cfg = _summaries.load_config()
+    backend_name = cfg.get("backend")
+    if not (cfg.get("enabled") and backend_name):
+        return None
+    sm = get_summarizer(backend_name, cfg.get("model"), cfg.get("openai_compat"))
+    if not (sm and sm.is_available()):
+        return None
+    return lambda prompt, timeout: _summaries.ask_untrusted(sm, prompt, timeout=timeout)
+
+
+_spend_watch_deps = _sw_engine.Deps(
+    source=_spend_watch_rows,
+    budgets=_spend_watch_budgets,
+    load_events=_spend_watch_events,
+    get_llm=_spend_watch_llm,
+    emit=notif.emit,
+)
+_spend_watch_scheduler = _sw_engine.Scheduler(_spend_watch_deps)
+app.include_router(_sw_api.build_router(lambda: _spend_watch_deps))
+
+
+@app.on_event("startup")
+async def _spend_watch_startup():
+    # The task only reads the settings file each tick until the user enables
+    # Spend Watch; see spend_watch/engine.py for the schedule rules.
+    try:
+        _spend_watch_scheduler.start()
+    except Exception as e:  # noqa: BLE001 - never block startup
+        _log.warning("spend watch: scheduler not started (%s)", type(e).__name__)
+
+
+@app.on_event("shutdown")
+async def _spend_watch_shutdown():
+    await _spend_watch_scheduler.stop()
+
+
+# ---------------------------------------------------------------------------
 # Notification center (see notifications.py for the storage model)
 # ---------------------------------------------------------------------------
 
@@ -14475,6 +14552,28 @@ def _session_in_filters(s: Dict[str, Any], from_b: Optional[str], to_b: Optional
     return True
 
 
+async def _merged_sessions(from_b: Optional[str], to_b: Optional[str], agents: List[str],
+                           models: List[str], projects: List[str], *,
+                           include_live: bool) -> List[Dict[str, Any]]:
+    """The dashboard's working set for a window: the durable store (full
+    history, filtered in SQL) merged with the live scan (freshest in-flight
+    sessions). The live scan only matters for a window that reaches today, so
+    a purely historical query is served entirely from SQLite, with no file
+    scan. Shared by /analytics and Spend Watch so both count the same sessions."""
+    import history_store
+    stored = await _asyncio.to_thread(history_store.query, from_b, to_b, agents, models, projects)
+    merged: Dict[tuple, Dict[str, Any]] = {(s["agent"], s["id"]): s for s in stored}
+    if include_live:
+        for s in await get_sessions_cached():
+            if not _session_in_filters(s, from_b, to_b, agents, models, projects):
+                continue
+            key = (s.get("agent"), s.get("id"))
+            if s.get("stub") and key in merged:
+                continue  # a zero-value stub must never overwrite a persisted real row
+            merged[key] = s  # live wins over stored
+    return list(merged.values())
+
+
 @app.get("/analytics")
 async def get_analytics(
     from_: Optional[str] = Query(None, alias="from"),
@@ -14495,25 +14594,12 @@ async def get_analytics(
     if granularity not in ("day", "week", "month"):
         granularity = "day"
 
-    # Build the working set from the durable store (full history, filtered in
-    # SQL) merged with the live scan (freshest in-flight sessions). The live
-    # scan only matters for a window that reaches today, so a purely-historical
-    # query is served entirely from SQLite — no file scan.
     from_b = _date_bound(from_, end=False)
     to_b = _date_bound(to, end=True)
-    stored = history_store.query(from_b, to_b, agents, models, projects)
-    merged: Dict[tuple, Dict[str, Any]] = {(s["agent"], s["id"]): s for s in stored}
     today_local = datetime.now().astimezone().strftime("%Y-%m-%d")
     window_includes_today = (to_b is None) or (to is None) or (to >= today_local)
-    if window_includes_today:
-        for s in await get_sessions_cached():
-            if not _session_in_filters(s, from_b, to_b, agents, models, projects):
-                continue
-            key = (s.get("agent"), s.get("id"))
-            if s.get("stub") and key in merged:
-                continue  # a zero-value stub must never overwrite a persisted real row
-            merged[key] = s  # live wins over stored
-    sessions = list(merged.values())
+    sessions = await _merged_sessions(from_b, to_b, agents, models, projects,
+                                      include_live=window_includes_today)
     by_agent = {}; by_day = {}; by_model = {}
     for s in sessions:
         agent = s["agent"]
