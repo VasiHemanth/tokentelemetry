@@ -323,7 +323,7 @@ function OpenAICompatForm({ model, onModelChange, config, onChange }: OpenAIComp
       <div>
         <div className="flex items-baseline justify-between gap-2 mb-1.5">
           <label className={cn(LABEL_CLS, "mb-0")}>Endpoint</label>
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             {ENDPOINT_PRESETS.map((p) => (
               <button
                 key={p.label}
