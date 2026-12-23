@@ -36,6 +36,26 @@ from .base import (
 from . import paths
 
 
+def _mcp_rows(servers: Dict[str, Any]) -> List[List[str]]:
+    """Name / command / args table rows with secrets stripped. The raw args can
+    carry an inline --api-key, so they go through recall_sources.strip_secrets
+    (drops env/headers, strips secret args) + redact before display
+    (GHSA-qxf3-5wv9-fwqx #3)."""
+    import recall_sources as _rs
+    from redact import redact as _redact
+    rows: List[List[str]] = []
+    for name, cfg in sorted(servers.items()):
+        try:
+            safe = _rs.strip_secrets(cfg if isinstance(cfg, dict) else {})
+            cmd = _redact(safe["command"]) or "—"
+            args = safe["args"][:3]
+            args_s = " ".join(_redact(str(a)) for a in args) if args else "—"
+        except Exception:
+            cmd, args_s = "—", "—"
+        rows.append([name, cmd, args_s])
+    return rows
+
+
 def _json(path: Path) -> Optional[Any]:
     if not path.exists():
         return None
@@ -544,12 +564,7 @@ def build_pi(*, with_disk: bool = True) -> Dict[str, Any]:
     mcp = safe(lambda: _json(root / "mcp.json"), "pi mcp")
     servers = (mcp or {}).get("mcpServers") if isinstance(mcp, dict) else None
     if isinstance(servers, dict) and servers:
-        rows = []
-        for name, cfg in sorted(servers.items()):
-            cmd = cfg.get("command") if isinstance(cfg, dict) else None
-            args = cfg.get("args") if isinstance(cfg, dict) else None
-            rows.append([name, str(cmd or "—"),
-                         " ".join(str(a) for a in args[:3]) if isinstance(args, list) else "—"])
+        rows = _mcp_rows(servers)
         sections.append(section(
             "table", "MCP servers", tilde(root / "mcp.json"),
             columns=["Name", "Command", "Args"], rows=rows,
@@ -689,12 +704,7 @@ def build_omp(*, with_disk: bool = True) -> Dict[str, Any]:
     mcp = safe(lambda: _json(root / "mcp.json"), "omp mcp")
     servers = (mcp or {}).get("mcpServers") if isinstance(mcp, dict) else None
     if isinstance(servers, dict) and servers:
-        rows = []
-        for name, cfg in sorted(servers.items()):
-            cmd = cfg.get("command") if isinstance(cfg, dict) else None
-            args = cfg.get("args") if isinstance(cfg, dict) else None
-            rows.append([name, str(cmd or "—"),
-                         " ".join(str(a) for a in args[:3]) if isinstance(args, list) else "—"])
+        rows = _mcp_rows(servers)
         sections.append(section(
             "table", "MCP servers", tilde(root / "mcp.json"),
             columns=["Name", "Command", "Args"], rows=rows,

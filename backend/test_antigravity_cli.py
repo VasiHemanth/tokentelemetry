@@ -329,20 +329,29 @@ def test_artifacts_rejects_symlink_escape_and_outside_paths():
 
 
 def test_artifacts_serves_legit_under_allowlist():
+    # Post GHSA-qxf3-5wv9-fwqx: only files the scanners actually list as artifacts
+    # are served, judged by where the path ends: a nested brain markdown note is,
+    # a loose file at the agent-dir root is NOT (that root also holds sign-in files).
     with tempfile.TemporaryDirectory() as d:
-        # GEMINI_DIR is on the allow-list; point it at a tmpdir so the test
-        # doesn't depend on the agent being installed on the machine running
-        # it (e.g. a CI runner) or write into the user's real ~/.gemini.
-        orig = main.GEMINI_DIR
+        brain = Path(d) / "antigravity" / "brain"
+        orig_dirs, orig_gem = main.ANTIGRAVITY_BRAIN_DIRS, main.GEMINI_DIR
+        main.ANTIGRAVITY_BRAIN_DIRS = [brain]
         main.GEMINI_DIR = Path(d)
         try:
-            f = main.GEMINI_DIR / "tt_artifact_serve_test.txt"
-            f.write_text("hello")
-            status, served = _call_artifact(str(f))
+            good = brain / "sess1" / "note.md"
+            good.parent.mkdir(parents=True)
+            good.write_text("hello")
+            status, served = _call_artifact(str(good))
             assert status == "ok"
-            assert served == str(f.resolve())  # serves the resolved path
+            assert served == str(good.resolve())  # serves the resolved path
+
+            # A loose file at the GEMINI_DIR root is no longer servable.
+            loose = main.GEMINI_DIR / "tt_artifact_serve_test.txt"
+            loose.write_text("hello")
+            assert _call_artifact(str(loose))[0] == "denied"
         finally:
-            main.GEMINI_DIR = orig
+            main.ANTIGRAVITY_BRAIN_DIRS = orig_dirs
+            main.GEMINI_DIR = orig_gem
 
 
 def test_chat_scan_dedups_sids_and_drops_ghost_sessions():

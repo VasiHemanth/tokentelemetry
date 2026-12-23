@@ -1,6 +1,8 @@
-from fastapi import FastAPI, Body, Request, Query
+from fastapi import FastAPI, Body, Depends, HTTPException, Request, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from file_access import is_instruction_file, is_plain_id, rule as _file_rule, servable_file
+from redact import redact
 from anyio import CapacityLimiter
 from anyio.to_thread import run_sync
 import os
@@ -383,7 +385,18 @@ def _pid_alive(pid: int) -> bool:
     except (ProcessLookupError, PermissionError, OSError):
         return False
 
-app = FastAPI(title="TokenTelemetry API")
+async def _plain_ids(request: Request) -> None:
+    """Ids become part of file names/globs, so on every route they must not name a
+    path (GHSA-qxf3-5wv9-fwqx #2). Covers the id-like params that reach a path or a
+    glob: session_id, agent_id and the agent key. doc_id uses the {…:path} converter
+    and is validated in its own handler."""
+    for name in ("session_id", "agent_id", "agent"):
+        for value in (request.path_params.get(name), request.query_params.get(name)):
+            if value and not is_plain_id(value):
+                raise HTTPException(status_code=400, detail="Invalid id")
+
+
+app = FastAPI(title="TokenTelemetry API", dependencies=[Depends(_plain_ids)])
 
 # Enable CORS for the Next.js frontend.
 #
@@ -436,8 +449,22 @@ def _origin_host(raw: str) -> str:
 
 
 def _loopback_origin_regex() -> str:
-    """Loopback on any port. Always active, never configurable."""
-    return r"^https?://(?:" + "|".join(_LOOPBACK_ORIGIN_HOSTS) + r")(?::\d+)?$"
+    """Loopback, on the dashboard's port when it is known. Always active.
+
+    bin/cli.js, the desktop app and compose.yml pass the dashboard's own port in
+    TT_DASHBOARD_PORT; other pages on this PC (a dev server, a preview) have no
+    business reading the API, and before this they could. Started by hand the
+    port is unknown, so any loopback port is allowed (listed as a residual risk)."""
+    port = os.environ.get("TT_DASHBOARD_PORT", "").strip()
+    hosts = "|".join(_LOOPBACK_ORIGIN_HOSTS)
+    if port.isdigit():
+        # A browser omits :80/:443 from the Origin, so for those match the port as
+        # optional, but still ONLY that port, never any loopback port (that was a
+        # fail-open when the dashboard ran on 80/443).
+        suffix = rf"(?::{port})?$" if port in ("80", "443") else rf":{port}$"
+    else:
+        suffix = r"(?::\d+)?$"  # started by hand, port unknown; residual risk, documented
+    return r"^https?://(?:" + hosts + ")" + suffix
 
 
 def _remote_origin_regex() -> Optional[str]:
@@ -512,16 +539,48 @@ def _presented_token(request: Request) -> str:
     return (request.query_params.get("token") or "").strip()
 
 
+def _is_foreign_name(host_header: str) -> bool:
+    """True for a domain name that is neither this PC's nor opted in. A website can
+    point its own name at 127.0.0.1 (DNS rebinding), and its pages then count as
+    same-origin here; the name in Host is what gives it away. Plain addresses
+    (an IP, or a bracketed IPv6 literal) can't be used that way."""
+    host = _origin_host(host_header)
+    if not host:
+        return False  # a missing Host carries no domain, so it can't be a rebinding name
+    bare = host.strip("[]")
+    # A real IP literal (IPv4, or IPv6 which always contains a colon) can't be
+    # pointed at this PC by a name, so it's never foreign. A non-IP inside brackets
+    # (e.g. "[evil.com]") is NOT exempt; that was a bypass.
+    if ":" in bare or re.fullmatch(r"[\d.]+", bare):
+        return False
+    allowed = {_origin_host(h) for h in os.environ.get("TT_ALLOWED_ORIGINS", "").split(",")}
+    return host != "localhost" and host not in allowed
+
+
 class RemoteAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        client = request.client.host if request.client else None
         token = os.environ.get("TT_AUTH_TOKEN", "").strip()
+        presented = _presented_token(request)
+        # A request that would pass without presenting the token (a loopback client,
+        # or any client when no token is configured) is the one a rebinding website
+        # rides in on, so its Host name must be ours or opted in. Checked for every
+        # such caller (Docker's gateway is NOT loopback, so the old loopback-only
+        # guard left container deployments open).
+        token_ok = bool(token) and presented and hmac.compare_digest(presented, token)
+        # A caller that would otherwise be let in WITHOUT presenting the token: no
+        # token configured (the local default, and Docker, whose client is not
+        # loopback), or a loopback client, is the one a rebinding website rides in
+        # on, so for those the Host name must be ours or opted in. A remote client
+        # on a token-gated server still gets the normal 401 token prompt below.
+        if ((not token) or _is_loopback(client)) and _is_foreign_name(request.headers.get("host", "")):
+            return JSONResponse(status_code=403, content={
+                "detail": "This address is not allowed. Add its name to --allowed-origins to use it."})
         if not token:
             return await call_next(request)  # gate disabled (local default)
-        client = request.client.host if request.client else None
         if _is_loopback(client):
             return await call_next(request)  # local is always exempt
-        presented = _presented_token(request)
-        if presented and hmac.compare_digest(presented, token):
+        if token_ok:
             return await call_next(request)
         # Never echo the expected token; just say what's needed.
         return JSONResponse(
@@ -898,6 +957,37 @@ CLINE_VSCODE_DIR = Path(
     os.environ.get("TT_CLINE_VSCODE_DIR")
     or (VSCODE_BASE / "User" / "globalStorage" / "saoudrizwan.claude-dev")
 ).expanduser()
+
+
+def _gemini_plan_text(pp: str) -> str:
+    """Read a Gemini exit_plan_mode plan. ``pp`` comes from on-disk chat JSON, so
+    only a real .md plan inside ~/.gemini/tmp that is not a credential/history file
+    is read; anything else is an arbitrary local-file read (GHSA-3w4h class) and is
+    refused, returning a harmless stored-at note instead."""
+    try:
+        rp = Path(os.path.realpath(pp))
+        ok = (rp.is_file() and rp.suffix.lower() == ".md"
+              and rp.is_relative_to(Path(os.path.realpath(GEMINI_DIR / "tmp")))
+              and not _recall_sources.is_never_index(rp))
+        if ok:
+            with open(rp, "r", encoding="utf-8", errors="replace") as pf:
+                return pf.read()
+    except Exception:
+        pass
+    return f"(plan stored at {pp})"
+
+
+def _cline_transcript_ok(p: Path) -> bool:
+    """A messages_path from the Cline CLI's sqlite may legitimately live anywhere
+    (the CLI stores an absolute path of its choosing), so this can't be contained
+    to a fixed root without breaking real installs. Instead require a .json
+    transcript that is not a credential/history file, so the value can't be
+    repointed at auth.json / .credentials.json etc. (GHSA-3w4h class)."""
+    try:
+        rp = Path(os.path.realpath(p))
+        return rp.is_file() and rp.suffix.lower() == ".json" and not _recall_sources.is_never_index(rp)
+    except (OSError, ValueError):
+        return False
 
 # Meta Muse Code writes date-sharded event logs. Prime Agent writes one JSONL
 # conversation tree per session. Both variables are overridable for containers
@@ -1659,6 +1749,8 @@ def _antigravity_cli_trace(db_path: Path, session_id: str) -> List[Dict[str, Any
 
 def _antigravity_first_prompt(sid: str, fallback_text: str = "") -> str:
     """Extract the first user prompt for an Antigravity session to use as display intent."""
+    if not is_plain_id(sid):  # sid from on-disk logs; must not name a path (GHSA-3w4h)
+        return fallback_text[:100] if fallback_text else ""
     for brain_root in ANTIGRAVITY_BRAIN_DIRS:
         b_dir = brain_root / sid / ".system_generated" / "logs"
         for tname in ["transcript_full.jsonl", "transcript.jsonl"]:
@@ -4591,7 +4683,7 @@ def _scan_cline_sessions() -> List[Dict[str, Any]]:
             messages_path = row["messages_path"]
             if tokens["input"] == 0 and tokens["output"] == 0 and tokens["cached"] == 0 and messages_path:
                 mp = Path(messages_path)
-                if mp.exists():
+                if _cline_transcript_ok(mp) and mp.exists():
                     try:
                         with open(mp, "r", encoding="utf-8", errors="replace") as f:
                             mdata = json.load(f)
@@ -4706,7 +4798,7 @@ def _scan_cline_sessions() -> List[Dict[str, Any]]:
 
                 transcript_path = CLINE_VSCODE_DIR / "tasks" / sid / "api_conversation_history.json"
                 artifacts: List[Dict[str, Any]] = []
-                if transcript_path.exists():
+                if is_plain_id(sid) and transcript_path.exists():  # sid from taskHistory.json (GHSA-3w4h)
                     artifacts.append({"name": "api_conversation_history.json", "path": str(transcript_path), "type": "document"})
 
                 out.append({
@@ -7071,6 +7163,8 @@ def _antigravity_subagent_children(sid: str) -> List[str]:
     """Child conversation ids spawned by an Antigravity session, from the
     INVOKE_SUBAGENT steps in its brain transcript. Empty when none/no transcript."""
     kids: List[str] = []
+    if not is_plain_id(sid):  # id comes from on-disk logs; must not name a path (GHSA-3w4h)
+        return kids
     for brain_dir in ANTIGRAVITY_BRAIN_DIRS:
         tpath = brain_dir / sid / ".system_generated" / "logs" / "transcript_full.jsonl"
         if not tpath.exists():
@@ -7124,6 +7218,8 @@ def _antigravity_attach_goals(sessions: List[Dict[str, Any]]) -> None:
     if not ag:
         return
     for sess in ag:
+        if not is_plain_id(sess.get("id")):  # id from on-disk logs; must not name a path (GHSA-3w4h)
+            continue
         for brain_dir in ANTIGRAVITY_BRAIN_DIRS:
             tpath = brain_dir / sess["id"] / ".system_generated" / "logs" / "transcript.jsonl"
             try:
@@ -9067,13 +9163,8 @@ def _scan_sessions_sync():
                                             if _sk:
                                                 skill_counts[_sk] = skill_counts.get(_sk, 0) + 1
                                         if tc.get("name") == "exit_plan_mode":
-                                            plan_text = ""
                                             pp = (tc.get("args") or {}).get("plan_path")
-                                            if pp:
-                                                try:
-                                                    with open(pp, "r", encoding="utf-8", errors="replace") as pf:
-                                                        plan_text = pf.read()
-                                                except Exception: plan_text = f"(plan stored at {pp})"
+                                            plan_text = _gemini_plan_text(pp) if pp else ""
                                             if not plan_text:
                                                 plan_text = (tc.get("args") or {}).get("plan") or tc.get("resultDisplay") or ""
                                             if plan_text:
@@ -9116,7 +9207,10 @@ def _scan_sessions_sync():
                         _session_last_ts: Dict[str, str] = {}
                         for _le in _logs:
                             _lsid = _le.get("sessionId")
-                            if not _lsid or _lsid in _all_chat_sids: continue
+                            # sessionId is read from on-disk logs.json; a traversal
+                            # or absolute id here became `tmp_dir / _lsid / "plans"`
+                            # and disclosed arbitrary *.md files (GHSA-3w4h).
+                            if not is_plain_id(_lsid) or _lsid in _all_chat_sids: continue
                             _session_last_ts[_lsid] = _le.get("timestamp", "")
                             if _le.get("type") == "user":
                                 if _lsid not in _session_msgs: _session_msgs[_lsid] = []
@@ -10123,6 +10217,8 @@ def _archive_opted_in_transcripts(data: List[Dict[str, Any]]) -> None:
 
 def _resolve_transcript_path(agent: str, session_id: str) -> Optional[Path]:
     """Best-effort single-file transcript path for archivable agents."""
+    if not is_plain_id(session_id) or not is_plain_id(agent):  # ids reach a glob (GHSA-3w4h)
+        return None
     try:
         if agent == "claude":
             hits = list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl"))
@@ -10311,39 +10407,53 @@ async def get_remote_access(request: Request):
     return {"enabled": True, "url": url, "token": token}
 
 
+def _artifact_rules():
+    """The folders and file types the scanners actually surface as a session's
+    artifacts, and nothing else. An agent's own folder also holds its sign-in,
+    settings and history, so the old whole-folder allow-list handed those out too;
+    each rule below pins one folder to the exact shapes its scanner emits.
+
+    Judged by where a path REALLY ends (symlinks resolved), so a link planted
+    inside an allowed folder cannot reach a file outside it. Keep in step with the
+    `artifacts.append(...)` sites in the scanners above."""
+    media = "png|jpe?g|webp|gif|mp4|mov|webm"
+    shown = r"(?:[^/.][^/]*/)+[^/.][^/]*"  # ≥1 folder deep, and neither dirs nor file hidden
+    rules = [
+        # Claude: rendered HTML artifacts under projects/, plus memory/*.md.
+        _file_rule(CLAUDE_DIR / "projects", r"(?:[^/.][^/]*/)?memory/[^/.][^/]*\.md|" + shown + r"\.html?"),
+        # Claude background-job HTML deliverables, shown on the project Artifacts tab:
+        # ~/.claude/jobs/<job>/tmp/.../<name>.html (document artifacts). HTML only.
+        _file_rule(CLAUDE_DIR / "jobs", r"[^/.][^/]*/tmp/(?:[^/.][^/]*/)*[^/.][^/]*\.html?"),
+        # Antigravity brain stores (cli/ide/plain): markdown + media, including
+        # nested screenshots/ and artifacts/ subdirs.
+        *(_file_rule(d, shown + rf"\.(?:md|{media})") for d in ANTIGRAVITY_BRAIN_DIRS),
+        # Antigravity browser recordings and the tmp artifacts tree (images/video).
+        _file_rule(GEMINI_DIR / "antigravity" / "browser_recordings", shown + rf"\.(?:{media})"),
+        _file_rule(GEMINI_DIR / "tmp", rf"[^/]+/artifacts/[^/]+\.(?:{media})"),
+        # Cursor per-project terminal captures; Cline task transcript; Kimi wire log.
+        _file_rule(CURSOR_DIR / "projects", r"[^/]+/terminals/[^/]+\.txt"),
+        _file_rule(CLINE_VSCODE_DIR / "tasks", r"[^/]+/api_conversation_history\.json"),
+        _file_rule(KIMI_SESSIONS_DIR, r"[^/]+/[^/]+/wire\.jsonl"),
+    ]
+    return rules
+
+
 @app.get("/artifacts")
 @app.head("/artifacts")  # the artifacts-tab preview HEAD-checks file existence
 async def get_artifact(path: str):
-    """Stream a local artifact file securely."""
+    """Stream one of the files the dashboard lists as a session's artifact.
+
+    Only the folders and file types in _artifact_rules() are served, judged by
+    where the path really ends. Sign-in files, settings and history in the same
+    agent folders are no longer reachable (GHSA-qxf3-5wv9-fwqx)."""
     from fastapi.responses import FileResponse
-    p = Path(path)
-    # Security: only serve files from known agent directories. We compare the
-    # *resolved* path (symlinks collapsed) against each resolved allow-root, so a
-    # symlink planted inside an allowed dir that points outside it is rejected.
-    # Antigravity's brain/CLI stores live under GEMINI_DIR already, but we list
-    # them explicitly so the allow-list survives any future narrowing of that
-    # root (and documents that those artifacts are intentionally served).
-    allowed = [CLAUDE_DIR, CODEX_DIR, GEMINI_DIR, QWEN_DIR, VIBE_DIR, CURSOR_DIR,
-               VSCODE_BASE, CURSOR_BASE, KIMI_DIR, *ANTIGRAVITY_BRAIN_DIRS, ANTIGRAVITY_CLI_DIR]
-    try:
-        resolved = p.resolve()
-    except Exception:
-        resolved = None
-    is_safe = False
-    if resolved is not None:
-        for a in allowed:
-            try:
-                if resolved.is_relative_to(a.resolve()):
-                    is_safe = True; break
-            except Exception: continue
-
-    if not is_safe or resolved is None or not resolved.exists() or not resolved.is_file():
-        from fastapi import HTTPException
+    found = servable_file(path, _artifact_rules())
+    if found is None:
         raise HTTPException(status_code=403, detail="Unauthorized or not found")
-
-    # Serve the validated, resolved path (not the raw input) so the file we
-    # checked is exactly the file we return — closes any symlink-swap window.
-    return FileResponse(str(resolved))
+    # Artifact pages are written by agents. Opened directly they must not run
+    # scripts on this origin, and must not be MIME-sniffed into something active.
+    return FileResponse(str(found), headers={
+        "Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff"})
 
 
 @app.get("/cache/status")
@@ -10543,6 +10653,12 @@ async def get_session_detail(session_id: str, agent: str, raw: bool = False):
 
 
 def _load_session_detail(session_id: str, agent: str, *, raw: bool = False):
+    # Defense in depth: the route dependency already rejects a path-shaped id, but
+    # this helper is also reached with ids a model, a saved note or an on-disk log
+    # supplied (e.g. _antigravity / recall). A backslash-bearing id reached the
+    # same glob on Windows (GHSA-qxf3-5wv9-fwqx #2).
+    if not is_plain_id(session_id) or not is_plain_id(agent):
+        return {"error": "Not found"}
     if agent == "claude":
         files = list(CLAUDE_DIR.glob(f"projects/**/{session_id}.jsonl")) or list(CLAUDE_DIR.glob(f"sessions/{session_id}.json"))
         if not files: return {"error": "Not found"}
@@ -11484,7 +11600,7 @@ def _load_session_detail(session_id: str, agent: str, *, raw: bool = False):
                 srow = None
             if srow and srow["messages_path"]:
                 mp = Path(srow["messages_path"])
-                if mp.exists():
+                if _cline_transcript_ok(mp) and mp.exists():
                     try:
                         with open(mp, "r", encoding="utf-8", errors="replace") as f:
                             mdata = json.load(f)
@@ -14858,11 +14974,28 @@ def _read_json(p: Path):
     try: return json.loads(p.read_text())
     except Exception: return None
 
+def _mcp_row(name: str, cfg: Dict[str, Any], scope: str, agent: str, p: Path) -> Dict[str, Any]:
+    """One MCP server without its secrets. env, headers, arguments and userinfo
+    never leave the API (GHSA-qxf3-5wv9-fwqx #3); a url keeps only scheme+host, a
+    command is redacted of inline tokens. Rendered through recall_sources, the same
+    secret-stripping the wiki index already uses."""
+    try:
+        safe = _recall_sources.strip_secrets(cfg if isinstance(cfg, dict) else {})
+        command = redact(safe["command"]) or None
+        url = safe["url"] or None
+    except Exception:
+        # A malformed server config must never 500 /config, fall back to the name only.
+        command = url = None
+    return {"name": name, "scope": scope, "agent": agent,
+            "command": command, "url": url,
+            "type": cfg.get("type") if isinstance(cfg, dict) else None,
+            "source": str(p)}
+
 def _mcps_from_claude_settings(p: Path, scope: str):
     d = _read_json(p) or {}
     # Claude stores servers in ~/.claude.json (projects) or .mcp.json
     servers = d.get("mcpServers") or d.get("servers") or {}
-    return [{"name": n, "scope": scope, "agent": "claude", "command": (v.get("command") if isinstance(v, dict) else None), "type": (v.get("type") if isinstance(v, dict) else None), "source": str(p)} for n, v in servers.items()] if isinstance(servers, dict) else []
+    return [_mcp_row(n, v if isinstance(v, dict) else {}, scope, "claude", p) for n, v in servers.items()] if isinstance(servers, dict) else []
 
 def _mcps_from_json(p: Path, scope: str, agent: str):
     d = _read_json(p) or {}
@@ -14871,26 +15004,27 @@ def _mcps_from_json(p: Path, scope: str, agent: str):
     out = []
     for n, v in servers.items():
         if isinstance(v, dict):
-            out.append({"name": n, "scope": scope, "agent": agent, "command": v.get("command"), "url": v.get("url"), "type": v.get("type"), "source": str(p)})
+            out.append(_mcp_row(n, v, scope, agent, p))
     return out
 
 def _mcps_from_codex_toml(p: Path, scope: str):
     if not p.exists(): return []
     try: txt = p.read_text()
     except Exception: return []
-    out = []
-    current = None
+    servers: Dict[str, Dict[str, Any]] = {}
+    current: Optional[Dict[str, Any]] = None
     for line in txt.splitlines():
         s = line.strip()
-        if s.startswith("[mcp_servers."):
-            current = {"name": s[len("[mcp_servers."):].rstrip("]").strip('"'), "scope": scope, "agent": "codex", "source": str(p)}
-            out.append(current)
-        elif current and "=" in s and not s.startswith("["):
+        if s.startswith("["):
+            # Only the server's own table. [mcp_servers.x.env] and its like hold
+            # the secrets, so they get their own (ignored) bucket rather than being
+            # merged onto the server row as before (which leaked env values).
+            m = re.match(r"""\[mcp_servers\.("[^"]+"|'[^']+'|[^.\]"']+)\]""", s)
+            current = servers.setdefault(m.group(1).strip("\"'"), {}) if m else None
+        elif current is not None and "=" in s:
             k, v = s.split("=", 1)
-            current[k.strip()] = v.strip().strip('"')
-        elif s.startswith("["):
-            current = None
-    return out
+            current[k.strip()] = v.strip().strip('"').strip("'")  # TOML uses either quote
+    return [_mcp_row(n, cfg, scope, "codex", p) for n, cfg in servers.items()]
 
 def _collect_subagents(base: Path, scope: str, agent: str):
     """Claude Code subagents: *.md files under agents/ with frontmatter."""
@@ -14958,6 +15092,9 @@ def _collect_commands(base: Path, scope: str, agent: str):
     return out
 
 def _memory_preview(p: Path, scope: str, agent: str):
+    # Only a real instruction file (CLAUDE.md / .mdc / .cursorrules), judged after
+    # resolving links, so a symlink named like one can't surface another file's text.
+    if not is_instruction_file(p): return None
     try: txt = p.read_text(errors="ignore")
     except Exception: return None
     return {"scope": scope, "agent": agent, "path": str(p), "name": p.name, "preview": txt[:2000], "truncated": len(txt) > 2000, "size": len(txt)}
@@ -15515,9 +15652,33 @@ def summarizer_available():
         {"name": s.name, "display_name": s.display_name} for s in available_summarizers()
     ]}
 
+#: Stands in for the saved API key wherever the summarizer settings leave this
+#: process, so a localhost page reading /config/summarizer never gets the key.
+_SAVED_KEY = "********"
+
+
+def _without_key(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    server = cfg.get("openai_compat") if isinstance(cfg, dict) else None
+    if not isinstance(server, dict) or not server.get("api_key"):
+        return cfg
+    return {**cfg, "openai_compat": {**server, "api_key": _SAVED_KEY}}
+
+
+def _with_saved_key(server: Any) -> Any:
+    """Settings coming back from the page, with the stand-in turned back into the
+    real key, but only when the endpoint is unchanged, or a page could point the
+    endpoint elsewhere and have the saved key sent to it."""
+    if not isinstance(server, dict) or server.get("api_key") != _SAVED_KEY:
+        return server
+    saved = _summaries.load_config().get("openai_compat") or {}
+    if str(server.get("endpoint") or "").rstrip("/") != str(saved.get("endpoint") or "").rstrip("/"):
+        raise HTTPException(status_code=400, detail="The server address changed, so enter the API key again.")
+    return {**server, "api_key": saved.get("api_key") or ""}
+
+
 @app.get("/config/summarizer")
 def get_summarizer_config():
-    return _summaries.load_config()
+    return _without_key(_summaries.load_config())
 
 @app.put("/config/summarizer")
 def put_summarizer_config(cfg: dict = Body(...)):
@@ -15532,14 +15693,14 @@ def put_summarizer_config(cfg: dict = Body(...)):
             detail=f"unknown summarizer backend {backend!r}; expected one of {sorted(KNOWN_BACKENDS)}",
         )
     with _SUMMARIZER_CONFIG_UPDATE_LOCK:
-        saved = _summaries.save_config(cfg)
+        saved = _summaries.save_config({**cfg, "openai_compat": _with_saved_key(cfg.get("openai_compat"))})
         try:
             _telemetry.update_context(
                 summarizer_backend=(saved.get("backend") if saved.get("enabled") else "none") or "none"
             )
         except Exception:
             pass
-    return saved
+    return _without_key(saved)
 
 
 @app.get("/summarizer/ollama/models")
@@ -15573,7 +15734,7 @@ def _test_openai_compat(cfg: dict):
     from summarizers.errors import classify as _classify_err
 
     options = cfg.get("openai_compat") if isinstance(cfg.get("openai_compat"), dict) else cfg
-    sm = OpenAICompatSummarizer(model=cfg.get("model"), config=options)
+    sm = OpenAICompatSummarizer(model=cfg.get("model"), config=_with_saved_key(options))
     try:
         sample = sm.summarize("Reply with the single word: ok", timeout=30)
         return {"ok": True, "sample": sample[:200], "endpoint": sm.endpoint}

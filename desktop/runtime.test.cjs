@@ -42,6 +42,9 @@ test("desktop startup gives both children a localhost-only contract", async () =
   assert.deepEqual(calls[1].args.slice(0, 5), ["run", "dev", "--", "--hostname", "localhost"]);
   assert.equal(calls[0].options.env.NEXT_PUBLIC_API_BASE, `http://localhost:${services.apiPort}/`);
   assert.equal(calls[1].options.env.NEXT_PUBLIC_API_BASE, `http://localhost:${services.apiPort}/`);
+  // The backend is told which port the dashboard runs on, so CORS admits only
+  // that loopback origin (GHSA-qxf3-5wv9-fwqx).
+  assert.equal(calls[0].options.env.TT_DASHBOARD_PORT, String(services.frontendPort));
   assert.equal(services.url, `http://localhost:${services.frontendPort}/`);
 });
 

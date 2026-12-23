@@ -85,7 +85,7 @@ def is_never_index(path: Any) -> bool:
 # ----------------------------------------------------------------- secrets
 
 _SECRET_KEY_RE = re.compile(
-    r"(token|secret|passw|pwd|api[-_]?key|apikey|auth|bearer|credential|private[-_]?key|"
+    r"(token|secret|pass|pwd|api[-_]?key|apikey|auth|bearer|credential|private[-_]?key|"
     r"access[-_]?key|session|cookie|(^|[-_.])key($|[-_.]))", re.I)
 _HEADER_FLAGS = {"-h", "--header", "--headers"}
 _OPAQUE_ARG_RE = re.compile(r"^[A-Za-z0-9_\-+/=.]{32,}$")
@@ -101,14 +101,16 @@ def _safe_url(url: Any) -> str:
         return ""
     try:
         u = urlsplit(url.strip())
+        # .hostname / .port parse lazily and raise ValueError on a bad authority
+        # (e.g. a templated "localhost:${PORT}"); catch it here so /config can't 500.
+        if not u.scheme or not u.hostname:
+            return ""
+        host = u.hostname
+        port = f":{u.port}" if u.port else ""
     except ValueError:
         return ""
-    if not u.scheme or not u.hostname:
-        return ""
-    host = u.hostname
     if ":" in host:
         host = f"[{host}]"
-    port = f":{u.port}" if u.port else ""
     return f"{u.scheme}://{host}{port}"
 
 
