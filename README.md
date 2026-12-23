@@ -299,7 +299,7 @@ Use the built-in flags when you can reach the machine directly (tailnet, LAN, or
 ```
 
 - `--host 0.0.0.0` (or a concrete IP) makes the backend listen on all interfaces.
-- `--allowed-origins` configures CORS on the backend and allowed dev origins for Next.js.
+- `--allowed-origins` configures CORS on the backend and allowed dev origins for Next.js. List every name you open the dashboard by, including one a reverse proxy on this machine passes through; any other Host name is refused.
 - On a non-loopback `--host`, a random token is **auto-generated and printed once** (unless you pass `--auth-token` or `--insecure-no-auth`).
 - The launcher prints a connect URL (`http://.../?token=...`) and the dashboard shows a "Connect a device" panel with a QR code.
 - Your own browser on the server machine (loopback) never needs the token. Remote clients send it as `Authorization: Bearer <token>` (or `?token=...` for images and artifacts).

@@ -38,10 +38,16 @@ services:
     environment:
       - TT_HOST=0.0.0.0
       - TT_API_PORT=8000
+      # The published dashboard port the browser uses; CORS is pinned to it so
+      # other localhost pages cannot read the API (GHSA-qxf3-5wv9-fwqx).
+      - TT_DASHBOARD_PORT=${PORT:-13000}
       - TOKENTELEMETRY_DATA_DIR=/tt-data
       - TOKENTELEMETRY_HOME=/tt-data
       - TZ=${TZ:-}
       - TT_AUTH_TOKEN=${TT_AUTH_TOKEN:-}
+      # Extra hostnames you open the dashboard by (reverse proxy, tailnet). A
+      # foreign Host is otherwise refused; list its name here (comma-separated).
+      - TT_ALLOWED_ORIGINS=${TT_ALLOWED_ORIGINS:-}
     volumes:
       - tt_data:/tt-data
       # Agent log directories (read-only) — add/remove to match what's on this host.
