@@ -16,12 +16,13 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from tt_paths import data_dir
@@ -643,10 +644,67 @@ class ClaudeQuotaProvider:
         return QuotaSnapshot(self.provider_id, self.display_name, now, resources, plan)
 
 
+def _opencode_data_dirs(home: Path, environment: Dict[str, str]) -> List[Path]:
+    dirs: List[Path] = []
+    data_dir_override = (environment.get("OPENCODE_DATA_DIR") or "").strip()
+    xdg = (environment.get("XDG_DATA_HOME") or "").strip()
+    if data_dir_override:
+        dirs.append(Path(data_dir_override).expanduser())
+    elif xdg:
+        dirs.append(Path(xdg).expanduser() / "opencode")
+    default = home / ".local" / "share" / "opencode"
+    if default not in dirs:
+        dirs.append(default)
+    return dirs
+
+
+def _opencode_credentials(home: Path, environment: Dict[str, str], integration: str) -> Iterable[Dict[str, Any]]:
+    """Yield the logins OpenCode saved for one integration, best first.
+
+    OpenCode 2.x keeps logins in the ``credential`` table of its database and
+    never writes ``auth.json``; 1.x used only that file. An upgraded install
+    can have both, with the file left behind, so the database goes first.
+    """
+    dirs = _opencode_data_dirs(home, environment)
+    for directory in dirs:
+        # Non-default release channels name the file opencode-<channel>.db.
+        try:
+            databases = sorted(directory.glob("opencode*.db"), key=lambda path: (path.name != "opencode.db", path.name))
+        except OSError:
+            continue
+        for database in databases:
+            try:
+                with closing(sqlite3.connect(f"{database.absolute().as_uri()}?mode=ro", uri=True, timeout=2)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    rows = [dict(row) for row in connection.execute(
+                        "SELECT * FROM credential WHERE integration_id = ?", (integration,),
+                    )]
+            except sqlite3.Error:
+                continue  # 1.x database without the table, or unreadable
+            # OpenCode's own choice: the active login, else the newest.
+            rows.sort(key=lambda row: (bool(row.get("active")), row.get("time_created") or 0), reverse=True)
+            for row in rows:
+                try:
+                    value = json.loads(row.get("value") or "")
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(value, dict):
+                    yield value
+    for directory in dirs:
+        try:
+            raw = json.loads((directory / "auth.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        entry = raw.get(integration) if isinstance(raw, dict) else None
+        if isinstance(entry, dict):
+            yield entry
+
+
 class OpenCodeQuotaProvider:
     provider_id = "opencode"
     display_name = "OpenCode"
-    sign_in_hint = "OpenCode's saved login has expired. Run `opencode auth login` again."
+    sign_in_hint = "OpenCode's saved login has expired. Open OpenCode to renew it, or run `opencode auth login` again."
+    entitlement_hint = "Signed in to OpenCode, but this workspace has no OpenCode Go plan."
     usage_url = "https://opencode.ai/zen/go/v1/usage"
 
     def __init__(
@@ -659,36 +717,68 @@ class OpenCodeQuotaProvider:
         self.fetch_json = fetch_json
         self.environment = environment if environment is not None else os.environ
 
-    def _auth_paths(self) -> Iterable[Path]:
-        configured = self.environment.get("OPENCODE_DATA_DIR") or self.environment.get("XDG_DATA_HOME")
-        if configured and configured.strip():
-            yield Path(configured).expanduser() / ("auth.json" if self.environment.get("OPENCODE_DATA_DIR") else "opencode/auth.json")
-        yield self.home / ".local" / "share" / "opencode" / "auth.json"
+    def _api_keys(self) -> List[str]:
+        keys: List[str] = []
+        for entry in _opencode_credentials(self.home, self.environment, "opencode-go"):
+            key = entry.get("key")
+            if isinstance(key, str) and key.strip() and key.strip() not in keys:
+                keys.append(key.strip())
+        return keys
 
-    def _api_key(self) -> Optional[str]:
-        for path in self._auth_paths():
-            try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            entry = raw.get("opencode-go") if isinstance(raw, dict) else None
-            key = entry.get("key") if isinstance(entry, dict) else None
-            if isinstance(key, str) and key.strip():
-                return key.strip()
+    def _account(self) -> Optional[Dict[str, Any]]:
+        """The OpenCode account login, which covers Go without a separate key."""
+        for entry in _opencode_credentials(self.home, self.environment, "opencode"):
+            metadata = entry.get("metadata")
+            if entry.get("type") == "oauth" and isinstance(metadata, dict) and isinstance(metadata.get("orgID"), str):
+                return entry
         return None
 
     def has_local_credentials(self) -> bool:
-        return self._api_key() is not None
+        return bool(self._api_keys()) or self._account() is not None
 
-    def refresh(self, now: datetime) -> QuotaSnapshot:
-        key = self._api_key()
-        if not key:
-            raise RuntimeError(NOT_SIGNED_IN)
-        status, payload = self.fetch_json(self.usage_url, {"Authorization": f"Bearer {key}"})
-        if status in (401, 403):
-            raise RuntimeError(LOGIN_REJECTED)
+    def _account_usage(self, account: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+        access = account.get("access")
+        expires = _number(account.get("expires"))
+        # Only OpenCode may renew this login: refresh tokens rotate, so spending
+        # one here would sign the user out of OpenCode itself. 0 = no expiry.
+        if not isinstance(access, str) or not access.strip() or (expires and expires <= now.timestamp() * 1000):
+            raise RuntimeError(SESSION_EXPIRED)
+        metadata = account["metadata"]
+        url = self.usage_url
+        server = metadata.get("server")
+        if isinstance(server, str) and server.strip():
+            parts = urlsplit(server.strip())
+            if parts.scheme != "https" or not parts.netloc:
+                raise RuntimeError("usage request failed")
+            url = f"https://{parts.netloc}/zen/go/v1/usage"
+        status, payload = self.fetch_json(url, {
+            "Authorization": f"Bearer {access.strip()}",
+            "x-opencode-org-id": metadata["orgID"],
+        })
+        if status == 401:
+            raise RuntimeError(SESSION_EXPIRED)
+        if status == 403:  # signed in, but this workspace has no Go plan
+            raise RuntimeError(NOT_ENTITLED)
         if not 200 <= status < 300:
             raise RuntimeError("usage request failed")
+        return payload
+
+    def _usage_payload(self, now: datetime) -> Dict[str, Any]:
+        keys = self._api_keys()
+        account = self._account()
+        for key in keys:
+            status, payload = self.fetch_json(self.usage_url, {"Authorization": f"Bearer {key}"})
+            if status in (401, 403):
+                continue  # e.g. a revoked key left in auth.json
+            if not 200 <= status < 300:
+                raise RuntimeError("usage request failed")
+            return payload
+        if account is not None:
+            return self._account_usage(account, now)
+        raise RuntimeError(LOGIN_REJECTED if keys else NOT_SIGNED_IN)
+
+    def refresh(self, now: datetime) -> QuotaSnapshot:
+        payload = self._usage_payload(now)
         usage = payload.get("usage")
         if not isinstance(usage, dict):
             raise RuntimeError("invalid response")
@@ -716,9 +806,15 @@ class CopilotQuotaProvider:
     sign_in_hint = "The saved GitHub Copilot login has expired. Sign in to Copilot again."
     usage_url = "https://api.github.com/copilot_internal/user"
 
-    def __init__(self, home: Optional[Path] = None, fetch_json: FetchJSON = _fetch_json) -> None:
+    def __init__(
+        self,
+        home: Optional[Path] = None,
+        fetch_json: FetchJSON = _fetch_json,
+        environment: Optional[Dict[str, str]] = None,
+    ) -> None:
         self.home = home or Path.home()
         self.fetch_json = fetch_json
+        self.environment = environment if environment is not None else os.environ
 
     def _token(self) -> Optional[str]:
         for path in (
@@ -760,13 +856,11 @@ class CopilotQuotaProvider:
         here — local, on the user's own machine, read immediately before the
         request — and is documented as a fallback in the design note.
         """
-        try:
-            raw = json.loads((self.home / ".local" / "share" / "opencode" / "auth.json").read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        entry = raw.get("github-copilot") if isinstance(raw, dict) else None
-        token = entry.get("access") if isinstance(entry, dict) else None
-        return token.strip() if isinstance(token, str) and token.strip() else None
+        for entry in _opencode_credentials(self.home, self.environment, "github-copilot"):
+            token = entry.get("access")
+            if isinstance(token, str) and token.strip():
+                return token.strip()
+        return None
 
     def has_local_credentials(self) -> bool:
         return self._token() is not None
