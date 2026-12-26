@@ -1,0 +1,103 @@
+---
+title: Spend Watch
+description: An opt-in agent that watches AI spend on this machine, explains problems in plain language, and posts a digest and alerts to Slack, Microsoft Teams or a webhook.
+---
+
+import { Callout } from 'fumadocs-ui/components/callout';
+
+Spend Watch checks the sessions TokenTelemetry already reads, finds spending problems, and tells you what to do about each one, with numbers. You can read the findings on the **Spend Watch** page, and you can have a daily digest and immediate alerts posted to a team channel. When every developer on a team runs TokenTelemetry, the channel gives the team one shared view of its spend.
+
+Spend Watch reads this machine's data only. There is no team server: each machine posts its own digest.
+
+<Callout title="Off by default">Spend Watch does nothing until you turn it on. While it is off, no digest or alert is sent anywhere. You can still open the page, run a check by hand, and press **Send test** on a channel to check it (that sends one fixed test message, with no findings or numbers, to that channel only).</Callout>
+
+## What it looks for
+
+Every check compares the last 24 hours (or 7 days) with the days before it. A "day" in a baseline is a 24-hour block before the window, and the baseline is the median of those blocks over the lookback period (14 days by default; 7 to 60).
+
+| Check | Fires when | Severity |
+| --- | --- | --- |
+| **Spend spike** | A project, agent or model spent at least `spike_ratio` times its usual amount (default 2x) **and** at least `spike_min_usd` more (default $5). A scope with no spend on at least half the lookback days has no baseline and is skipped. | Warning; critical at twice the ratio |
+| **Runaway session** | One session cost at least `runaway_session_usd` (default $10), or at least 5x the median session of the same agent and project (needs 10 earlier sessions, and the session must cost at least $1). | Warning; critical at twice the threshold |
+| **Reasoning waste** | A session spent more reasoning tokens than output tokens, and at least `reasoning_min_tokens` (default 5,000). Works for every agent that records reasoning. | Warning |
+| **Low cache hits** | For an agent and model that report cache reads, cached / (input + cached) fell below `cache_hit_min` (default 30%) across at least 3 sessions with 50,000+ prompt tokens. If the lookback has a baseline, it must also be 10 points below it. | Warning |
+| **Model fit** | Sessions on an expensive model produced at most `model_fit_max_output_tokens` (default 2,000) output tokens, and the same tokens on a cheaper model of the same provider would have cost at least $1 less in total. This is a suggestion: short output does not prove a task was easy. | Info |
+| **Budget forecast** | A weekly or monthly [budget](/docs/features/budgets) is on track to reach its limit before it resets, at the current daily pace. Skipped on the first day of a period and for rolling budgets. | Warning; critical once exceeded |
+
+One project's spike usually lifts its agent and model too. When a project spike in the same run accounts for at least 80% of an agent's or model's spike (that project's sessions are at least 80% of the agent's or model's spend in the window), the agent or model finding is dropped and named in the project finding instead ("This also explains the spike on agent claude and model claude-opus-4-6."). If no single project reaches 80%, for example two projects that each drive half of it, the agent or model spike stays a finding of its own.
+
+A digest shows at most 5 findings of each kind and 20 in total, most severe first. Each finding lists up to 3 sessions, and links to them in the app.
+
+The cheaper-model pairs live in one small table, `CHEAPER_MODEL` in `backend/spend_watch/detectors.py` (for example Claude Opus to Sonnet, GPT-5.4 to GPT-5.4 mini, Gemini Pro to Flash).
+
+## The agent steps
+
+Both are optional and use the summarizer you set up under [AI summaries](/docs/features/summarization).
+
+- **Narrative.** Set *narrative* to *summarizer* and the digest opens with a short plain-language paragraph. The model sees only metrics (kinds, severities, scope labels and numbers), never session titles, paths or transcript text. The list of findings below it is always written by TokenTelemetry, so every number is in the digest even if the model leaves it out. If the summarizer fails, the digest uses a fixed template.
+- **Investigate.** Turn on *investigate* and, for up to 3 top findings that point at a session, the summarizer reads that session's condensed, redacted summary brief and suggests the likely cause in at most two sentences, for example a failing test loop or re-reading large files. Each run is capped at 3 model calls, 60 seconds per call and 150 seconds in total. These explanations can echo your prompts, so they appear in the app but are sent to a channel only if you turn on *share explanations*.
+
+## Channels
+
+Add up to 10 channels in Spend Watch settings.
+
+| Kind | URL to paste |
+| --- | --- |
+| **Slack** | An [incoming webhook](https://api.slack.com/messaging/webhooks) URL. Messages use Block Kit. |
+| **Microsoft Teams** | The URL of a Teams Workflows flow that posts a webhook request to a channel. Messages are an Adaptive Card (1.4). |
+| **Webhook** | Any HTTPS endpoint that accepts JSON. |
+
+URLs must use HTTPS (plain HTTP is accepted only for `localhost`). TokenTelemetry does not follow redirects, waits at most 10 seconds and retries twice on HTTP 429 or 5xx. Use **Send test** to check a channel. It works whether Spend Watch is on or off, because you are asking for that one message.
+
+A webhook receives:
+
+```json
+{
+  "event": "spend_watch.digest",
+  "generated_at": "2026-12-10T09:00:00+05:30",
+  "member_label": "Asha · Payments team",
+  "window": "24h",
+  "totals": { "spend_usd": 42.5, "sessions": 9, "baseline_daily_usd": 6.25 },
+  "findings": [{ "id": "runaway_session:3f2a…", "kind": "runaway_session", "severity": "critical",
+                 "title": "…", "detail": "…", "recommendation": "…", "scope": { "agent": "claude" },
+                 "metrics": { "cost_usd": 31.5 }, "impact_usd": null,
+                 "sessions": [{ "agent": "claude", "cost_usd": 31.5 }] }],
+  "text": "the whole digest as plain text",
+  "narrative_source": "template"
+}
+```
+
+`event` is `spend_watch.digest`, `spend_watch.alert` or `spend_watch.test`. If you set a signing secret, each request carries `X-TT-Timestamp` (Unix seconds) and `X-TT-Signature: sha256=<hex>`, the HMAC-SHA256 of `<timestamp>.<raw body>` with the secret. Check the signature and reject old timestamps on the receiving side.
+
+## What is sent
+
+A channel message contains the member label, the window, totals, and for each finding its kind, severity, title, detail, recommendation, metrics, estimated impact, and the agent and cost of its sessions.
+
+It never contains file paths, session titles, transcript or prompt text, session ids, or webhook secrets. A project appears only as its folder name, and only if *include project names* is on. Investigate explanations are included only if *share explanations* is on.
+
+See [Update Check & Privacy](/docs/configuration/privacy) for how this fits with TokenTelemetry's other outbound features.
+
+## Schedule
+
+- **Digest:** once a day, on the days you pick (weekdays by default), at or after the time you pick (09:00 local by default). If the app was closed at that time, the digest goes out the next time it runs that day. Missed days are not replayed.
+- **Alerts:** with *alerts immediate* on, a critical finding is sent as soon as Spend Watch sees it (it checks every 10 minutes), once per finding per day. A finding that already went out in that day's digest is not sent again.
+- Warnings and critical findings also appear in the notification bell.
+
+If two TokenTelemetry processes share a data folder (for example the dashboard and the desktop app), only one of them posts.
+
+## Where settings live
+
+In the data directory (`~/.tokentelemetry/` by default):
+
+| File | Contents |
+| --- | --- |
+| `spend-watch.json` | Settings. No secrets. |
+| `spend-watch-channels.json` | Channel URLs and secrets. Owner-only (`600`) on macOS and Linux. |
+| `spend-watch-state.json` | The last digest date and the alerts already sent today. |
+| `spend-watch-history.json` | The last 50 runs. |
+
+The API never returns a channel URL or secret, only a masked URL and whether a secret is set.
+
+## MCP
+
+The `tokentelemetry mcp` server has a `get_spend_findings` tool (`window`: `24h` or `7d`), so a coding agent can ask what is driving spend. It only reads findings; it never posts to a channel.

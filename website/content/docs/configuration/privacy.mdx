@@ -3,7 +3,7 @@ title: Update Check & Privacy
 description: Control the optional update check and anonymous product telemetry — what's sent, how to disable each.
 ---
 
-TokenTelemetry is 100% local by design. Your agent logs, session transcripts, token counts, and costs never leave your machine. Two narrow outbound features exist and can be disabled independently.
+TokenTelemetry is 100% local by design. Your agent logs and session transcripts never leave your machine. Three narrow outbound features exist and can be disabled independently: the update check and anonymous product telemetry, described below, and Spend Watch, which is off until you turn it on.
 
 ![Updates & Privacy settings showing the Anonymous usage stats and Check for updates toggles](/screenshots/privacy-settings.png)
 
@@ -55,11 +55,26 @@ TT_NO_TELEMETRY=1 tokentelemetry
 
 `DO_NOT_TRACK=1` also disables telemetry (respecting the [Global Privacy Control](https://globalprivacycontrol.org/) convention).
 
+## Spend Watch (opt-in)
+
+[Spend Watch](/docs/features/spend-watch) posts a spend digest and alerts to the Slack, Microsoft Teams or webhook channels you add. It is **off by default**; while it is off it sends no digest or alert. The only thing it sends while off is a test message you ask for with **Send test** on one channel, and that message carries no findings or numbers.
+
+**What is sent, and only to the channel URLs you entered:** your member label, the time window, total spend and session count, and for each finding its kind, severity, a generated title, detail and recommendation, its numbers (costs, token counts, ratios), and the agent and cost of the sessions behind it. Model and agent names appear as scope labels. A project appears only as its folder name, and only when *include project names* is on. The likely-cause explanations from *investigate* are sent only when *share explanations* is on, because they can echo your prompts.
+
+**What is never sent:** file paths, session titles, transcript or prompt text, session ids, and webhook URLs or secrets. A webhook secret is used only to sign the request.
+
+Requests go only to HTTPS URLs (plain HTTP only to `localhost`), redirects are not followed, and channel URLs and secrets are stored in `spend-watch-channels.json` in the data directory, readable by your user only on macOS and Linux.
+
+If you turn on the narrative or investigate steps, Spend Watch also uses the summarizer you configured under AI summaries. The narrative sees numbers only. Investigate sends a redacted, condensed summary of up to three sessions to that summarizer, the same kind of brief the summary feature uses, so a hosted summarizer receives that text.
+
+**Disabling:** Spend Watch page → turn Spend Watch off, or remove its channels.
+
 ## Summary
 
 | Feature | Default | Disable in app | Disable via env |
 | --- | --- | --- | --- |
 | Update check | On | Settings → Updates & privacy | `TT_NO_UPDATE_CHECK=1` |
 | Product telemetry | On | Settings → Updates & privacy | `TT_NO_TELEMETRY=1` or `DO_NOT_TRACK=1` |
+| Spend Watch channels | Off | Spend Watch page | — |
 
-Both toggles are stored in `~/.tokentelemetry/preferences.json`.
+The update check and telemetry toggles are stored in `~/.tokentelemetry/preferences.json`; Spend Watch settings are in `spend-watch.json` and its channels in `spend-watch-channels.json` in the same folder.

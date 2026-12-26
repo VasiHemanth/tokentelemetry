@@ -1,6 +1,21 @@
 {
   "releases": [
     {
+      "tag": "2026-12-11",
+      "title": "Spend Watch for teams",
+      "highlights": [
+        {
+          "title": "Find what is driving your AI spend",
+          "description": "Spend Watch flags spend spikes, runaway sessions, wasted reasoning, low cache hits and budgets on track to run out, and says what to do about each in numbers. It is off until you turn it on.",
+          "href": "/spend-watch"
+        },
+        {
+          "title": "Share a daily spend digest with your team",
+          "description": "Post a digest and critical alerts to Slack, Microsoft Teams or a webhook, so a team where everyone runs TokenTelemetry sees its spend in one channel. File paths, session titles and prompts are never sent."
+        }
+      ]
+    },
+    {
       "tag": "2026-12-06",
       "title": "Faster searches in Recall",
       "highlights": [
