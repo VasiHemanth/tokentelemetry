@@ -47,7 +47,7 @@ exactly, so adding an agent to the roster without a quota entry fails the suite.
 | Codex | `$CODEX_HOME/auth.json`, `~/.codex/auth.json`, or `~/.config/codex/auth.json` | ChatGPT `wham/usage` and reset-credit endpoint |
 | Claude Code | `$CLAUDE_CONFIG_DIR/.credentials.json`, `~/.claude/.credentials.json`, or the macOS login Keychain | Anthropic OAuth usage |
 | Cursor | `~/Library/Application Support/Cursor/User/globalStorage/state.vscdb` | Cursor dashboard current-period usage |
-| OpenCode Go | `$OPENCODE_DATA_DIR/auth.json`, XDG data, or `~/.local/share/opencode/auth.json` | OpenCode Go usage |
+| OpenCode Go | the `credential` table in `opencode*.db` (2.x: a Go key or the OpenCode account login), then `auth.json` (1.x); both under `$OPENCODE_DATA_DIR`, XDG data, or `~/.local/share/opencode` | OpenCode Go usage |
 | GitHub Copilot | editor `apps.json`/`hosts.json`, GitHub CLI `hosts.yml`, or OpenCode's `github-copilot` entry | GitHub Copilot internal user quota |
 | Grok Code Fast | `~/.grok/auth.json` | Grok CLI billing credits |
 | Gemini CLI | `~/.gemini/oauth_creds.json` or `~/.config/gemini/oauth_creds.json` | Google Code Assist user quota |

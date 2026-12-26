@@ -9,6 +9,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import quotas as quotas_module
@@ -129,6 +131,121 @@ def test_opencode_and_copilot_providers_normalize_their_native_quota_shapes(tmp_
     assert copilot.resources["credits"].used == 25
     assert copilot.resources["credits"].limit == 100
     assert copilot.resources["extraUsage"].used == 4
+
+
+def _opencode_db(home, rows, name="opencode.db"):
+    """An OpenCode 2.x database holding (integration, value, active, created) logins."""
+    import sqlite3
+    folder = home / ".local" / "share" / "opencode"
+    folder.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(folder / name)
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute(
+        "CREATE TABLE credential (id text PRIMARY KEY, integration_id text, label text NOT NULL, value text NOT NULL,"
+        " connector_id text, method_id text, active integer, time_created integer NOT NULL, time_updated integer NOT NULL)"
+    )
+    for index, (integration, value, active, created) in enumerate(rows):
+        connection.execute(
+            "INSERT INTO credential VALUES (?, ?, 'test', ?, NULL, NULL, ?, ?, ?)",
+            (f"cred_{index}", integration, json.dumps(value), active, created, created),
+        )
+    connection.commit()
+    connection.close()
+
+
+def _opencode_account(expires=0, access="account-token", server="https://opencode.ai/console"):
+    return {"type": "oauth", "methodID": "device", "access": access, "refresh": "never-sent", "expires": expires,
+            "metadata": {"server": server, "orgID": "wrk_test", "orgName": "Personal"}}
+
+
+OPENCODE_NOW = datetime(2026, 12, 26, tzinfo=timezone.utc)
+OPENCODE_USAGE = {"usage": {"rolling": {"percent": 22}, "weekly": {"percent": 44}, "monthly": {"percent": 66}}}
+
+
+def _opencode_provider(home, reply):
+    calls = []
+
+    def fetch(url, headers):
+        calls.append((url, headers))
+        return reply(headers)
+
+    return OpenCodeQuotaProvider(home=home, fetch_json=fetch, environment={}), calls
+
+
+@pytest.mark.parametrize("name", ["opencode.db", "opencode-stable.db"])
+def test_opencode_v2_go_key_is_read_from_its_database(tmp_path, name):
+    _opencode_db(tmp_path, [
+        ("opencode-go", {"type": "key", "key": "old-key"}, 0, 2),
+        ("opencode-go", {"type": "key", "key": "active-key"}, 1, 1),
+    ], name)
+    provider, calls = _opencode_provider(tmp_path, lambda _headers: (200, OPENCODE_USAGE))
+
+    assert provider.has_local_credentials()
+    assert provider.refresh(OPENCODE_NOW).resources["weekly"].used == 44
+    assert [headers["Authorization"] for _url, headers in calls] == ["Bearer active-key"]
+
+
+def test_opencode_account_login_reads_go_usage_for_its_workspace(tmp_path):
+    _opencode_db(tmp_path, [("opencode", _opencode_account(), 1, 1)])
+    provider, calls = _opencode_provider(tmp_path, lambda _headers: (200, OPENCODE_USAGE))
+
+    assert provider.has_local_credentials()
+    assert provider.refresh(OPENCODE_NOW).resources["session"].used == 22
+    assert calls == [("https://opencode.ai/zen/go/v1/usage", {
+        "Authorization": "Bearer account-token", "x-opencode-org-id": "wrk_test",
+    })]
+
+
+def test_opencode_rejected_key_falls_back_to_the_account_login(tmp_path):
+    _opencode_db(tmp_path, [("opencode", _opencode_account(), 1, 1)])
+    (tmp_path / ".local/share/opencode/auth.json").write_text(json.dumps({"opencode-go": {"key": "revoked"}}))
+    provider, calls = _opencode_provider(
+        tmp_path, lambda headers: (401, {}) if headers["Authorization"] == "Bearer revoked" else (200, OPENCODE_USAGE))
+
+    assert provider.refresh(OPENCODE_NOW).resources["monthly"].used == 66
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("account, status, message, requests", [
+    (_opencode_account(), 403, "not entitled", 1),
+    (_opencode_account(), 401, "session expired", 1),
+    # Expired, or refused and blanked by OpenCode: nothing worth sending.
+    (_opencode_account(expires=1), 200, "session expired", 0),
+    (_opencode_account(access=""), 200, "session expired", 0),
+    # Never send the token over plain http.
+    (_opencode_account(server="http://opencode.ai/console"), 200, "usage request failed", 0),
+])
+def test_opencode_account_failures_say_what_is_wrong(tmp_path, account, status, message, requests):
+    _opencode_db(tmp_path, [("opencode", account, 1, 1)])
+    provider, calls = _opencode_provider(tmp_path, lambda _headers: (status, OPENCODE_USAGE))
+
+    assert provider.has_local_credentials()
+    with pytest.raises(RuntimeError, match=message):
+        provider.refresh(OPENCODE_NOW)
+    assert len(calls) == requests
+
+
+def test_opencode_v1_database_without_credentials_still_uses_auth_json(tmp_path):
+    import sqlite3
+    folder = tmp_path / ".local" / "share" / "opencode"
+    folder.mkdir(parents=True)
+    connection = sqlite3.connect(folder / "opencode.db")
+    connection.execute("CREATE TABLE session (id text)")
+    connection.commit()
+    connection.close()
+    provider, calls = _opencode_provider(tmp_path, lambda _headers: (200, OPENCODE_USAGE))
+    assert not provider.has_local_credentials()
+    with pytest.raises(RuntimeError, match="not logged in"):
+        provider.refresh(OPENCODE_NOW)
+
+    (folder / "auth.json").write_text(json.dumps({"opencode-go": {"type": "api", "key": "file-key"}}))
+    provider.refresh(OPENCODE_NOW)
+    assert [headers["Authorization"] for _url, headers in calls] == ["Bearer file-key"]
+
+
+def test_copilot_uses_the_login_in_the_opencode_v2_database(tmp_path):
+    _opencode_db(tmp_path, [("github-copilot", {"type": "oauth", "access": "copilot-token"}, None, 1)])
+    assert CopilotQuotaProvider(home=tmp_path, environment={})._token() == "copilot-token"
 
 
 def test_cursor_provider_reads_its_local_state_db_and_maps_monthly_quota(tmp_path):
