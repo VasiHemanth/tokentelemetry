@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(__file__))
 import main  # noqa: E402
 
@@ -14,6 +16,30 @@ def _write_rollout(root: Path, session_id: str, events: list[dict]) -> None:
     path = root / "sessions" / "2026" / "08" / f"rollout-test-{session_id}.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_codex_detail_joins_rollouts_and_prefers_live_twins(tmp_path, monkeypatch, compressed):
+    sid = "00000000-0000-4000-8000-000000000001"
+    folder = tmp_path / "sessions"
+    folder.mkdir()
+    monkeypatch.setattr(main, "CODEX_DIR", tmp_path)
+    earlier = folder / f"rollout-2026-07-01T10-00-00-{sid}.jsonl"
+    later = folder / f"rollout-2026-07-01T10-01-00-{sid}.jsonl"
+    call = {"type": "response_item", "payload": {"type": "function_call", "call_id": "a", "name": "read"}}
+    result = {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "a", "output": "ok"}}
+
+    later.write_text(json.dumps(result) + "\n", encoding="utf-8")
+    line = json.dumps(call) + "\n"
+    if compressed:
+        compressor = pytest.importorskip("zstandard").ZstdCompressor()
+        earlier.with_suffix(".jsonl.zst").write_bytes(compressor.compress(line.encode()))
+        later.with_suffix(".jsonl.zst").write_bytes(compressor.compress(line.encode()))
+    else:
+        earlier.write_text(line, encoding="utf-8")
+
+    for raw in (False, True):
+        assert asyncio.run(main.get_session_detail(sid, "codex", raw=raw)) == [call, result]
 
 
 def test_codex_detail_removes_event_msg_mirrors(tmp_path, monkeypatch):

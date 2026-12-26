@@ -10664,11 +10664,20 @@ def _load_session_detail(session_id: str, agent: str, *, raw: bool = False):
         if not files: return {"error": "Not found"}
         return _parse_session_jsonl_cached(files[0])
     elif agent == "codex":
-        files = list(CODEX_DIR.glob(f"sessions/**/rollout-*{session_id}*.jsonl"))
-        if not files and _zstd_rollouts_supported():
-            files = list(CODEX_DIR.glob(f"sessions/**/rollout-*{session_id}*.jsonl.zst"))
-        if not files: return {"error": "Not found"}
-        parsed = _parse_session_jsonl_cached(files[0])
+        # A resumed thread can span multiple timestamped rollouts. Match the
+        # scanner's preference for the live JSONL over its compressed twin.
+        rollouts: Dict[str, Path] = {}
+        for path in CODEX_DIR.glob(f"sessions/**/rollout-*{session_id}.jsonl*"):
+            if path.name.endswith(f"-{session_id}.jsonl"):
+                rollouts[path.name] = path
+            elif path.name.endswith(f"-{session_id}.jsonl.zst") and _zstd_rollouts_supported():
+                rollouts.setdefault(path.stem, path)
+        if not rollouts: return {"error": "Not found"}
+        parsed = [
+            event
+            for name in sorted(rollouts)
+            for event in _parse_session_jsonl_cached(rollouts[name])
+        ]
         return parsed if raw else _canonicalize_codex_trace(parsed)
     elif agent == "grok":
         # Grok Build dialogue. chat_history.jsonl is the canonical conversation in
