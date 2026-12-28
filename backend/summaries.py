@@ -388,11 +388,15 @@ def build_custom_prompt(brief: Dict[str, Any], prompt: str, budget: int = CUSTOM
     )
 
 
-def ask_untrusted(sm: Any, prompt: str) -> str:
+def ask_untrusted(sm: Any, prompt: str, timeout: Optional[int] = None) -> str:
     """Run a prompt that embeds transcript text. CLI backends that can act on
     their own (claude, codex) are started without tools or with a read-only
-    sandbox, and the HTTP backend is asked for a longer, open-ended answer."""
+    sandbox, and the HTTP backend is asked for a longer, open-ended answer.
+    ``timeout`` (seconds) overrides the backend's default when a caller runs
+    under its own time budget (Spend Watch); omitted, nothing changes."""
     kw: Dict[str, Any] = {}
+    if timeout is not None:
+        kw["timeout"] = timeout
     name = getattr(sm, "name", "")
     if name in ("claude", "codex"):
         kw["untrusted"] = True
