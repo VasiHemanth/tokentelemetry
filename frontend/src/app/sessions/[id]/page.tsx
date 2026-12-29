@@ -187,6 +187,14 @@ function eventTokens(evt: TraceValue): StepTokens | null {
   return null;
 }
 
+function isToolCallType(type: unknown): boolean {
+  return type === "function_call" || type === "custom_tool_call" || type === "tool_use";
+}
+
+function isToolOutputType(type: unknown): boolean {
+  return type === "function_call_output" || type === "custom_tool_call_output";
+}
+
 function eventKind(evt: Event): StepKind {
   const type = evt.type;
   const role = evt.role || evt.message?.role;
@@ -196,16 +204,14 @@ function eventKind(evt: Event): StepKind {
   if (type === "event_msg" && payloadType === "user_message") return "user";
   if (type === "event_msg" && payloadType === "agent_message") return "assistant";
   if (type === "event_msg" && payloadType === "agent_reasoning") return "reasoning";
-  if (type === "event_msg" && payloadType === "function_call_output") return "tool_result";
-  // Codex function_call_output as response_item
-  if (type === "response_item" && payloadType === "function_call_output") return "tool_result";
+  if ((type === "event_msg" || type === "response_item") && isToolOutputType(payloadType)) return "tool_result";
 
   if (type === "session_meta" || type === "event_msg" || type === "turn_context") return "meta";
   if (type === "agent_reasoning" || evt.thoughts || payloadType === "reasoning" || type === "assistant_thinking") return "reasoning";
 
   if (Array.isArray(evt.payload) && (evt.payload as TraceValue[]).some((p: TraceValue) => p.kind === "thinking" || p.type === "thinking")) return "reasoning";
   if (role === "assistant" && Array.isArray(evt.message?.content) && evt.message.content.some((c: TraceValue) => c.type === "thinking" || c.type === "thought")) return "reasoning";
-  if (evt.toolCalls || payloadType === "function_call" || payloadType === "tool_use") return "tool";
+  if (evt.toolCalls || isToolCallType(payloadType)) return "tool";
   if (role === "assistant" && Array.isArray(evt.message?.content) && evt.message.content.some((c: TraceValue) => c.type === "tool_use")) return "tool";
   if ((type === "user" || role === "user") && Array.isArray(evt.message?.content) && evt.message.content.some((c: TraceValue) => c.type === "tool_result")) return "tool_result";
   if (type === "user" || role === "user" || (type === "response_item" && evt.payload?.role === "user") || type === "request_item") return "user";
@@ -289,7 +295,7 @@ function stepLabel(evt: Event, kind: StepKind): string {
     if (evt.toolCalls?.[0]) return displayText(evt.toolCalls[0].name) || "Tool call";
     const tu = Array.isArray(evt.message?.content) ? evt.message.content.find((c: TraceValue) => c.type === "tool_use") : null;
     if (tu) return displayText(tu.name) || "Tool call";
-    if (evt.payload?.type === "function_call" || evt.payload?.type === "tool_use") return displayText((evt.payload as TraceValue).name) || "Tool call";
+    if (isToolCallType(evt.payload?.type)) return displayText(evt.payload.name) || "Tool call";
   }
   if (kind === "user") {
     // Codex event_msg user_message
@@ -690,13 +696,16 @@ export default function SessionDetailPage() {
       .catch(() => {});
   }, [events, sessionInfo, agent]);
 
-  // Map each tool_use_id -> the user event carrying its tool_result. Built once
+  // Index tool results by tool_use_id or Codex call_id. Built once
   // per events change so the tool summary and waterfall can pair a call to its
   // result in O(1) instead of rescanning the whole event array per tool_use
   // (that rescan was O(n²) and dominated load time on long traces).
   const toolResultByUseId = useMemo(() => {
     const map = new Map<string, Event>();
     for (const e of events) {
+      if (e.type === "response_item" && isToolOutputType(e.payload?.type) && e.payload.call_id) {
+        map.set(e.payload.call_id, e);
+      }
       if (e.type === "user" && Array.isArray(e.message?.content)) {
         for (const c of e.message.content as TraceValue[]) {
           const rid = c?.tool_use_id;
@@ -742,8 +751,10 @@ export default function SessionDetailPage() {
       if (evt.toolCalls && ts) {
         evt.toolCalls.forEach((tc: TraceValue) => rows.push({ name: tc.name, start: ts, duration: 300 }));
       }
-      if ((evt.payload?.type === "function_call" || evt.payload?.type === "tool_use") && ts) {
-         rows.push({ name: evt.payload.name, start: ts, duration: 400 });
+      if (isToolCallType(evt.payload?.type) && ts) {
+        const result = toolResultByUseId.get(evt.payload.call_id);
+        const end = result && normalizeTs(result);
+        rows.push({ name: evt.payload.name, start: ts, duration: end == null ? 400 : Math.max(0, end - ts) });
       }
     });
     const m: Record<string, { count: number; total: number }> = {};
@@ -816,7 +827,12 @@ export default function SessionDetailPage() {
     const hasThoughts = Array.isArray(event.thoughts) ? event.thoughts.length > 0 : Boolean(event.thoughts);
     const hasToolCalls = Array.isArray(event.toolCalls) ? event.toolCalls.length > 0 : Boolean(event.toolCalls);
     const isReasoning = event.type === "agent_reasoning" || hasThoughts || (event.message?.role === "assistant" && (hasContentType(event, "thinking") || hasContentType(event, "thought"))) || event.payload?.type === "reasoning" || event.type === "assistant_thinking";
-    const isTool = hasToolCalls || (event.message?.role === "assistant" && hasContentType(event, "tool_use")) || (event.type === "user" && hasContentType(event, "tool_result")) || event.payload?.type === "function_call" || event.type === "tool_call" || event.type === "tool_result";
+    const isTool = hasToolCalls
+      || (event.message?.role === "assistant" && hasContentType(event, "tool_use"))
+      || (event.type === "user" && hasContentType(event, "tool_result"))
+      || isToolCallType(event.payload?.type)
+      || (event.type === "response_item" && isToolOutputType(event.payload?.type))
+      || event.type === "tool_call" || event.type === "tool_result";
     const hasThinkingPart = Array.isArray(event.payload) && event.payload.some((p: TraceValue) => p.kind === "thinking" || p.type === "thinking");
     const hasText = (Array.isArray(event.message?.content) && event.message.content.some((c: TraceValue) => (c.type === "text" || c.type === "input_text") && (c.text || c.input_text))) ||
                     (event.type === "response_item" && event.payload?.type === "message" && Array.isArray(event.payload.content) && event.payload.content.some((c: TraceValue) => c.text || c.input_text)) ||
@@ -884,8 +900,10 @@ export default function SessionDetailPage() {
            });
         }
         // Codex Tool Call Detection
-        if (evt.payload?.type === "function_call" || evt.payload?.type === "tool_use") {
-           tools.push({ name: evt.payload.name, start: startTime, end: startTime + 500, id: (evt.payload.name || "tool") + idx, idx });
+        if (isToolCallType(evt.payload?.type)) {
+           const result = toolResultByUseId.get(evt.payload.call_id);
+           const end = result && normalizeTs(result);
+           tools.push({ name: evt.payload.name, start: startTime, end: end == null ? startTime + 500 : Math.max(startTime, end), id: (evt.payload.name || "tool") + idx, idx });
         }
      });
      return tools;
@@ -1539,6 +1557,7 @@ export default function SessionDetailPage() {
                 )}
                 {sidebarTab === "tools" && <ToolsPanel summary={toolSummary} onJump={(name) => {
                    const idx = events.findIndex((e) => {
+                      if (isToolCallType(e.payload?.type) && e.payload.name === name) return true;
                       const mc = Array.isArray(e.message?.content) ? e.message.content : [];
                       const tu = mc.find?.((c: TraceValue) => c.type === "tool_use" && c.name === name);
                       return !!tu || !!e.toolCalls?.some?.((t: TraceValue) => t.name === name);
@@ -3232,7 +3251,7 @@ function EventCard({ event, mode = "all", agent, tokens, reasoningEffort }: { ev
        );
     }
 
-    if ((itemType === "function_call" || itemType === "tool_use") && mode !== "dialogue") {
+    if (isToolCallType(itemType) && mode !== "dialogue") {
        parts.push(
           <div className="bg-blue-500/5 border border-blue-500/20 rounded-[var(--tt-radius)] p-6 ml-4 border-l-4 border-l-blue-500/50 group">
             <div className="flex justify-between items-start mb-4">
@@ -3243,6 +3262,7 @@ function EventCard({ event, mode = "all", agent, tokens, reasoningEffort }: { ev
             </div>
             <pre className="bg-[var(--tt-sunken)] text-[var(--tt-brand)] p-5 rounded-xl text-[11px] overflow-x-auto font-mono border border-[var(--tt-border)]">
               {(() => {
+                if (itemType === "custom_tool_call" && typeof payload.input === "string") return payload.input;
                 const raw = payload.arguments || payload.input || payload.parameters;
                 if (typeof raw === "string") { try { return JSON.stringify(JSON.parse(raw), null, 2); } catch { return raw; } }
                 return JSON.stringify(raw, null, 2);
@@ -3337,9 +3357,11 @@ function EventCard({ event, mode = "all", agent, tokens, reasoningEffort }: { ev
     }
   }
 
-  // 10b. Codex function_call_output (tool result)
-  if (type === "response_item" && payload?.type === "function_call_output" && mode !== "dialogue") {
-    const output = payload.output;
+  // 10b. Codex tool result
+  if (type === "response_item" && isToolOutputType(payload?.type) && mode !== "dialogue") {
+    const output = payload.type === "custom_tool_call_output" && Array.isArray(payload.output)
+      ? displayText(payload.output) || payload.output
+      : payload.output;
     if (output !== undefined && output !== null) {
       parts.push(
         <div className="bg-[var(--tt-panel)] border border-[var(--tt-border)] rounded-[var(--tt-radius)] p-5 ml-8 group hover:border-emerald-500/30 transition-all">
