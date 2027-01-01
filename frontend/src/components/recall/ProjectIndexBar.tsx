@@ -111,6 +111,8 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
     if (runHere) { wasRunning.current = true; return; }
     if (!wasRunning.current) return;
     wasRunning.current = false;
+    // The old delta lists work this run just did; the new one can take a while to load.
+    setDelta(null);
     loadDelta();
     setSummary(null);
     onIndexChanged();
