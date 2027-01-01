@@ -231,11 +231,18 @@ export interface RecallIndexStatus {
   sessions_total: number;
   sessions_done: number;
   sessions_skipped: number;
+  documents_unreadable?: number;
   chunks_embedded: number;
   chunks_per_sec: number;
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+}
+
+/** Items a run is finished with, out of sessions_total. Unreadable items count,
+ *  since nothing more happens to them. Skipped (unchanged) items are not in the total. */
+export function indexRunProcessed(s: RecallIndexStatus): number {
+  return s.sessions_done + (s.documents_unreadable ?? 0);
 }
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -336,7 +343,7 @@ export function semanticState(s: RecallSettings, idx: RecallIndexStatus | null):
     };
   }
   if (idx && idx.state === "running") {
-    return { kind: "indexing", done: idx.sessions_done + idx.sessions_skipped, total: idx.sessions_total };
+    return { kind: "indexing", done: indexRunProcessed(idx), total: idx.sessions_total };
   }
   if (s.index.chunks === 0) return { kind: "not_indexed" };
   return { kind: "ready", chunks: s.index.chunks };
@@ -654,7 +661,7 @@ export interface IndexVectorEvent {
   preview: number[]; xy: [number, number];
 }
 export interface IndexProgress {
-  documents_done: number; chunks_embedded: number; chunks_reused: number; tokens: number; per_sec: number;
+  documents_done: number; documents_unreadable?: number; chunks_embedded: number; chunks_reused: number; tokens: number; per_sec: number;
   by_type: Record<string, number>; by_agent: Record<string, number>;
 }
 export type IndexProgressEvent = { seq: number; type: "progress" } & IndexProgress;

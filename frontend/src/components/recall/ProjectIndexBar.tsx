@@ -9,7 +9,7 @@ import { Button } from "@/components/ui";
 import { cn } from "@/lib/cn";
 import {
   effectiveModelName, fetchRecallCapability, fetchRecallDelta, fetchRecallIndexSummary, formatEstimate,
-  formatShortDate, startRecallIndexRun,
+  formatShortDate, indexRunProcessed, startRecallIndexRun,
   type RecallCapability, type RecallDelta, type RecallIndexSummary, type RecallProjectIndex,
 } from "@/lib/recall";
 import { sameRecallProject } from "@/lib/recallPure";
@@ -174,7 +174,7 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
       </Link>
     );
   } else if (runHere) {
-    const done = run?.sessions_done ?? 0;
+    const done = run ? indexRunProcessed(run) : 0;
     const total = run?.sessions_total ?? 0;
     icon = <Loader2 size={14} className="animate-spin text-[var(--tt-brand)] shrink-0" />;
     // The live view below carries the counts; skipped (unchanged) items are not work left to do.
@@ -253,7 +253,7 @@ export function ProjectIndexBar({ project, projectName, sessionCount, sem, picke
 
   const hasIndex = !!picker || delta?.state === "up_to_date" || delta?.state === "stale" || delta?.state === "model_changed";
   const pct = runHere && run && run.sessions_total > 0
-    ? Math.min(100, Math.round((run.sessions_done / run.sessions_total) * 100)) : 0;
+    ? Math.min(100, Math.round((indexRunProcessed(run) / run.sessions_total) * 100)) : 0;
 
   return (
     <section aria-label={`Meaning search for ${projectName}`}

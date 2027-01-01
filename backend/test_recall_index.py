@@ -1001,8 +1001,12 @@ def test_bad_image_does_not_stop_other_documents(store):
             raise ImageDecodeError("Invalid image")
 
     docs = [image_doc("bad.webp", b"bad"), file_doc("ok", "useful text")]
-    st = do_run(make_run(store, RejectImage(), images={"bad.webp": b"bad"}), PROJ, docs)
+    run = make_run(store, RejectImage(), images={"bad.webp": b"bad"})
+    st = do_run(run, PROJ, docs)
     assert st["state"] == "done" and st["documents_unreadable"] == 1
+    # Done plus unreadable covers the total, so a finished run reads as 100%.
+    last = [e for e in run.events() if e["type"] == "progress"][-1]
+    assert last["documents_done"] + last["documents_unreadable"] == st["documents_total"] == 2
     stored = store.documents(PROJ["key"])
     # The bad image is recorded with no chunks so delta does not re-offer it.
     assert stored[docs[0]["doc_id"]]["chunks"] == 0 and stored[docs[1]["doc_id"]]["chunks"] > 0

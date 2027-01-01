@@ -20,7 +20,7 @@ import { DocTypeIcon, docTypeMeta } from "@/components/recall/docTypes";
 import { HitGroupCard, SessionHeadLine, type HitGroup } from "@/components/recall/SessionRow";
 import {
   RECALL_DEFAULT_MAX_SESSIONS, RECALL_WIDE_MAX_SESSIONS, RECALL_DOC_TYPES,
-  fetchRecallSearch, queryNeedles, recallSessionsPath, localDayKey, localDayLabel,
+  fetchRecallSearch, indexRunProcessed, queryNeedles, recallSessionsPath, localDayKey, localDayLabel,
   type RecallProjectsResponse, type RecallSessionsResponse, type RecallSearchResponse,
   type RecallSession, type RecallMode, type RecallDocType, type RecallIndexProjects,
 } from "@/lib/recall";
@@ -608,7 +608,7 @@ function SearchResults({ submitted, project, agents, showProject, onSearchMore, 
             <span className="text-[var(--tt-fg-dim)]">Select a project to index it</span>
           ))}
           {sem.index?.state === "running" && (
-            <span className="tabular text-[var(--tt-fg-dim)]">Indexing {sem.index.sessions_done + sem.index.sessions_skipped}/{sem.index.sessions_total}</span>
+            <span className="tabular text-[var(--tt-fg-dim)]">Indexing {indexRunProcessed(sem.index)}/{sem.index.sessions_total}</span>
           )}
         </div>
       )}

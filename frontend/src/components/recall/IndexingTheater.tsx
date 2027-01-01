@@ -152,7 +152,7 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished, m
       setMapCount(engine.points.length);
       const t = Date.now();
       const s = samples.current;
-      s.push({ t, n: ev.documents_done });
+      s.push({ t, n: ev.documents_done + (ev.documents_unreadable ?? 0) });
       while (s.length > 2 && t - s[0].t > 30000) s.shift();
       if (s.length >= 2 && s[s.length - 1].t - s[0].t > 2000) {
         setRate((s[s.length - 1].n - s[0].n) / ((s[s.length - 1].t - s[0].t) / 1000));
@@ -250,7 +250,9 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished, m
   const onMapLeave = () => { engineRef.current?.setHover(null); setTip(null); };
 
   const total = start?.totals.documents ?? 0;
-  const docsDone = progress?.documents_done ?? 0;
+  // Unreadable items are finished too: nothing more will happen to them in this run.
+  const unreadable = progress?.documents_unreadable ?? 0;
+  const docsDone = (progress?.documents_done ?? 0) + unreadable;
   const pct = total > 0 ? Math.min(100, (docsDone / total) * 100) : 0;
   const byType = RECALL_DOC_TYPES.filter((t) => (start?.totals.by_type?.[t] ?? 0) > 0 || (progress?.by_type?.[t] ?? 0) > 0);
   const byAgent = Object.entries(progress?.by_agent ?? {}).sort((a, b) => b[1] - a[1]);
@@ -276,7 +278,7 @@ export function IndexingTheater({ project, enabled, images, runId, onFinished, m
         {reconnecting && live && <span className="text-[11px] text-[var(--tt-warn-fg)]" role="status">Reconnecting</span>}
         {total > 0 && !saved && (
           <span className="ml-auto tabular text-[12px] text-[var(--tt-fg-muted)]">
-            <span className="font-semibold text-[var(--tt-fg)]">{Math.floor(pct)}%</span> · {fmt(docsDone)} of {fmt(total)} items
+            <span className="font-semibold text-[var(--tt-fg)]">{Math.floor(pct)}%</span> · {fmt(docsDone)} of {fmt(total)} items{unreadable > 0 ? `, ${fmt(unreadable)} could not be read` : ""}
           </span>
         )}
       </div>

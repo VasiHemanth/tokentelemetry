@@ -1607,7 +1607,8 @@ class IndexRun:
                 return
             last_progress[0] = now
             per_sec = round(c["embedded"] / max(now - t0, 1e-9), 1)
-            log.append("progress", documents_done=c["done"], chunks_embedded=c["embedded"],
+            log.append("progress", documents_done=c["done"], documents_unreadable=c["unreadable"],
+                       chunks_embedded=c["embedded"],
                        chunks_reused=c["reused"], tokens=c["tokens"], per_sec=per_sec,
                        by_type=dict(by_type), by_agent=dict(by_agent))
             self._set(documents_done=c["done"], chunks_embedded=c["embedded"], chunks_reused=c["reused"],
@@ -1657,6 +1658,7 @@ class IndexRun:
                 if prep is None:
                     c["unreadable"] += 1
                     self._mark_unreadable(key, doc, lock_id, dim)
+                    progress()
                     continue
                 title = _title(doc.get("title"))
                 if prep.image is not None:
@@ -1698,6 +1700,7 @@ class IndexRun:
                     # it and keep indexing. Provider outages still stop the run.
                     c["unreadable"] += 1
                     self._mark_unreadable(key, doc, lock_id, dim)
+                    progress()
                     continue
                 first = next(iter(new_vecs.values()), None)
                 self.store.put_document(key, doc, lock_id, dim or len(first or []),
