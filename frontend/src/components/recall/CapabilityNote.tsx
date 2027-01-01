@@ -43,7 +43,7 @@ export function CapabilityNote({ cap, onIndexAnyway, busy }: {
             ))}
           </ul>
         ) : (
-          <p>Use Embedding setup to check indexing speed. You can also start indexing now.</p>
+          <p>Measure it with Check indexing speed in Settings, Recall. Indexing works without it.</p>
         )}
         {cap.estimate && (
           <p className="tabular">Estimated time: {cap.estimate.label} for {cap.estimate.chunks.toLocaleString()} chunks.</p>

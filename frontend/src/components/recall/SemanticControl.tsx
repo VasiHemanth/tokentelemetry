@@ -73,7 +73,14 @@ export function useRecallSemantic() {
       .catch(() => { /* keep the last known settings */ });
   }, []);
 
-  return { settings, setSettings, refresh, index, error, busy, setEnabled, build };
+  /** Re-read the run status, so polling starts when a run was started elsewhere. */
+  const refreshIndex = useCallback(() => {
+    fetchRecallIndexStatus()
+      .then((i) => { if (alive.current) setIndex(i); })
+      .catch(() => { /* keep the last known status */ });
+  }, []);
+
+  return { settings, setSettings, refresh, index, refreshIndex, error, busy, setEnabled, build };
 }
 
 export type RecallSemantic = ReturnType<typeof useRecallSemantic>;
@@ -129,7 +136,7 @@ export function SemanticControl({ sem, project, projectName, showBuild = true }:
     case "model_missing": chip = { label: "Model missing", tone: "warn" }; break;
     case "indexing": chip = { label: `Indexing ${st.done}/${st.total}`, tone: "busy" }; break;
     case "not_indexed": chip = { label: "Not indexed", tone: "warn" }; break;
-    default: chip = { label: "Ready", tone: "ok" };
+    default: chip = { label: "Engine ready", tone: "ok" };
   }
   const toneCls = {
     dim: "text-[var(--tt-fg-dim)] border-[var(--tt-border)]",
@@ -186,8 +193,9 @@ export function SemanticControl({ sem, project, projectName, showBuild = true }:
 
       {st.kind === "ready" && (
         <p className="text-[11px] text-[var(--tt-fg-dim)] tabular">
-          {settings.index.chunks.toLocaleString()} chunks from {settings.index.sessions.toLocaleString()} sessions.
-          {embeddedWithText(settings.semantic)}.
+          {embeddedWithText(settings.semantic)}. {settings.index.chunks.toLocaleString()} chunks stored across
+          the projects you have indexed. Indexes are per project: see which ones are covered in the Recall
+          project picker.
         </p>
       )}
       {index?.state === "error" && index.error && (

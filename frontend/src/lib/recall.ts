@@ -231,11 +231,18 @@ export interface RecallIndexStatus {
   sessions_total: number;
   sessions_done: number;
   sessions_skipped: number;
+  documents_unreadable?: number;
   chunks_embedded: number;
   chunks_per_sec: number;
   started_at: string | null;
   finished_at: string | null;
   error: string | null;
+}
+
+/** Items a run is finished with, out of sessions_total. Unreadable items count,
+ *  since nothing more happens to them. Skipped (unchanged) items are not in the total. */
+export function indexRunProcessed(s: RecallIndexStatus): number {
+  return s.sessions_done + (s.documents_unreadable ?? 0);
 }
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
@@ -336,7 +343,7 @@ export function semanticState(s: RecallSettings, idx: RecallIndexStatus | null):
     };
   }
   if (idx && idx.state === "running") {
-    return { kind: "indexing", done: idx.sessions_done + idx.sessions_skipped, total: idx.sessions_total };
+    return { kind: "indexing", done: indexRunProcessed(idx), total: idx.sessions_total };
   }
   if (s.index.chunks === 0) return { kind: "not_indexed" };
   return { kind: "ready", chunks: s.index.chunks };
@@ -488,6 +495,75 @@ export interface RecallDelta {
   estimate_seconds?: number | null;
 }
 
+/** Index state of one project as the picker shows it. Not indexed means absent. */
+export type RecallProjectIndexStatus =
+  | "indexed" | "update_available" | "model_changed" | "indexing" | "interrupted";
+
+export interface RecallProjectIndex {
+  status: RecallProjectIndexStatus;
+  updated_at: string | null;
+  model: string | null;
+  /** Searchable documents (stored with at least one chunk), by type. */
+  by_type: TypeCounts;
+  documents: number;
+  chunks: number;
+}
+
+export interface RecallIndexProjects {
+  projects: Record<string, RecallProjectIndex>;
+  total_projects: number;
+  semantic_enabled: boolean;
+}
+
+export function fetchRecallIndexProjects(signal?: AbortSignal): Promise<RecallIndexProjects> {
+  return api<RecallIndexProjects>("/recall/index/projects", { signal });
+}
+
+export type RecallInventoryStatus = "indexed" | "pending" | "changed" | "excluded" | "removed" | "unreadable";
+
+export type RecallInventoryCounts = { total: number } & Partial<Record<RecallInventoryStatus, number>>;
+
+export interface RecallIndexSummary {
+  project: RecallProjectRef;
+  by_type: Record<RecallDocType, RecallInventoryCounts>;
+  image_note: string | null;
+  /** False until a run has stored anything for the project. */
+  has_index: boolean;
+}
+
+export function fetchRecallIndexSummary(project: string, signal?: AbortSignal): Promise<RecallIndexSummary> {
+  return api<RecallIndexSummary>(`/recall/index/summary${qs({ project })}`, { signal });
+}
+
+export interface RecallInventoryItem {
+  doc_id: string;
+  type: RecallDocType;
+  title: string;
+  agent: string;
+  scope: string;
+  status: RecallInventoryStatus;
+  chunks: number;
+  session_id: string | null;
+  /** Display path of a file document, with `~`. */
+  path: string | null;
+  /** MCP only: the redacted description Recall embeds. */
+  preview: string;
+}
+
+export interface RecallInventoryPage {
+  items: RecallInventoryItem[];
+  total: number;
+  next_offset: number | null;
+  image_note: string | null;
+  has_index: boolean;
+}
+
+export function fetchRecallInventory(
+  project: string, kind: RecallDocType, offset: number, limit: number, signal?: AbortSignal,
+): Promise<RecallInventoryPage> {
+  return api<RecallInventoryPage>(`/recall/index/inventory${qs({ project, kind, offset, limit })}`, { signal });
+}
+
 export interface CapabilityReason { code: string; text: string; fix: string }
 export interface RecallCapability {
   provider: "ollama" | "api";
@@ -585,7 +661,7 @@ export interface IndexVectorEvent {
   preview: number[]; xy: [number, number];
 }
 export interface IndexProgress {
-  documents_done: number; chunks_embedded: number; chunks_reused: number; tokens: number; per_sec: number;
+  documents_done: number; documents_unreadable?: number; chunks_embedded: number; chunks_reused: number; tokens: number; per_sec: number;
   by_type: Record<string, number>; by_agent: Record<string, number>;
 }
 export type IndexProgressEvent = { seq: number; type: "progress" } & IndexProgress;

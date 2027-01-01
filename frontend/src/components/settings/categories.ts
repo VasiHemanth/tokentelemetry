@@ -67,6 +67,11 @@ export const SETTINGS_CATEGORIES: SettingCategory[] = [
     label: "Recall",
     items: [
       {
+        id: "recall-semantic",
+        label: "Meaning search",
+        description: "Turn semantic search on, pick the embedding provider and model, and image indexing.",
+      },
+      {
         id: "recall-search",
         label: "Search preferences",
         description: "Default match mode, native SQLite acceleration, and index storage.",

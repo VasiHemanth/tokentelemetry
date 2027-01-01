@@ -1,6 +1,32 @@
 {
   "releases": [
     {
+      "tag": "2027-01-01",
+      "title": "See which projects Recall has indexed",
+      "highlights": [
+        {
+          "title": "Index status in the project picker",
+          "description": "The Recall project picker now marks each project as indexed, not indexed or needing an update, and All projects shows how many are covered. Exact-word search still works on every session either way.",
+          "href": "/recall"
+        },
+        {
+          "title": "Watch a project being indexed",
+          "description": "While Recall indexes, you can see each item being read, embedded by the model and placed on the project map next to similar content, with time left and a per-type progress bar. An interrupted run shows how far it got and resumes from there.",
+          "href": "/recall"
+        },
+        {
+          "title": "See exactly what is indexed",
+          "description": "Open a project's indexed content to list its sessions, images, skills, commands, agents, files and MCP servers, with what is already searchable and what the next run will add.",
+          "href": "/recall"
+        },
+        {
+          "title": "A simpler Recall search page",
+          "description": "Agent and type filters now sit behind Filters, and meaning-search setup moved to Settings, Recall, so the search box and results come first.",
+          "href": "/settings#cat-recall"
+        }
+      ]
+    },
+    {
       "tag": "2026-12-06",
       "title": "Faster searches in Recall",
       "highlights": [
