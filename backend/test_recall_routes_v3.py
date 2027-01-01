@@ -904,9 +904,10 @@ def test_index_inventory_names_candidates_and_indexed_items(world):
     assert mcp["total"] == 1
     assert mcp["items"][0]["title"] == "lookup"
     assert mcp["items"][0]["status"] == "pending"
-    assert "tools.example.com" in mcp["items"][0]["preview"]
     # The URL's path and query never reach the embedded text (the file path field is local and fine).
-    assert "/private" not in mcp["items"][0]["preview"] and "key=fixture" not in json.dumps(mcp)
+    assert mcp["items"][0]["preview"] == (
+        "MCP server lookup (claude, project): transport http, url https://tools.example.com, tools: none listed")
+    assert "key=fixture" not in json.dumps(mcp)
 
     images = run(main.recall_index_inventory("app", "image"))
     assert [(row["title"], row["status"]) for row in images["items"]] == [("pic.png", "excluded")]
